@@ -372,8 +372,9 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile boolean loggedReconnectSkip = false;    // 后台重连被跳过（控制器/类加载器未就绪）仅记一次
     // 连接入口留痕：区分「SDK 门禁挡住」与「根本没发起」
     private static final ThreadLocal<Integer> connectGateState = new ThreadLocal<>();
-    private static final long CONNECT_ATTEMPT_LOG_MS = 5000;
+    private static final long CONNECT_ATTEMPT_LOG_MS = 5000;   // 二级防抖；主判据为「首次 + state 变化」
     private static volatile long lastConnectAttemptLogAt = 0;
+    private static volatile int lastLoggedConnectState = Integer.MIN_VALUE;   // 上次日志时的 state（哨兵=未打印）
     private static volatile boolean needFreshObject = false;        // B：冷启动对象待换（取"类型已知"对象，markConnected 清）
     // appContext 由 Application.onCreate 钩子（主线程）写、tick 线程读 → volatile。
     // 重连节拍已统一为 RECONNECT_INTERVAL_MS，不再读取屏幕状态。
@@ -991,13 +992,22 @@ public class MainHook implements IXposedHookLoadPackage {
                 + "，进入熔断（30s 探测，直至回传）");
     }
 
-    /** 连接入口日志（5s 限频）：state∈{1,2} 即 SDK connectWith() 会静默 return。 */
+    /**
+     * 连接入口日志：复用「状态观测」的变化打印口径——首次打印一次，之后仅当
+     * {@code mDataConnectState} 相对上次日志变化时打印，持续同 state 静默。
+     * 5s 限频仅作二级防抖（同一瞬间的突发多次 connect）。state∈{1,2} 即 SDK connectWith()
+     * 会静默 return；0↔1/2 的变化天然会打印，满足「首次连接尝试 / 连接状态迁移」硬底线。
+     */
     private static void logConnectAttempt(int state) {
         long now = System.currentTimeMillis();
-        if (now - lastConnectAttemptLogAt < CONNECT_ATTEMPT_LOG_MS) return;
+        if (now - lastConnectAttemptLogAt < CONNECT_ATTEMPT_LOG_MS) return;   // 二级防抖
+        boolean first = (lastLoggedConnectState == Integer.MIN_VALUE);
+        if (!first && state == lastLoggedConnectState) return;                 // 持续同 state：静默
         lastConnectAttemptLogAt = now;
+        lastLoggedConnectState = state;
         boolean blocked = (state == 1 || state == 2);
         XposedBridge.log(TAG + " 连接尝试: state=" + state
+                + (first ? "（首次）" : "")
                 + " gate=" + (blocked ? "blocked（connectWith 预计静默 return）" : "pass"));
     }
 
