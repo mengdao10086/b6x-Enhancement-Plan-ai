@@ -557,6 +557,7 @@ static const char *status_field_value(const char *line, const char *field) {
 #define APP_PKG_B7X "com.fdg.flashplay.farsef"
 
 #define ARBITRATE_INTERVAL 15   // app 存活仲裁间隔（秒）：合并扫描后仍较低频，兼顾拉起/清理响应
+#define ARBITRATE_INTERVAL_OFFLINE 60   // 断联且 APP_LAUNCH_ENABLED=0：只剩重复 app 淘汰，降频到 60s
 
 // ======================== App 拉起与看门狗状态 ========================
 // 死链自动重启：BLE 已连但冷/热/转速回传同时是全 0（宿主 connect 时的默认对象）连续 N 个周期
@@ -2373,15 +2374,20 @@ static void update_cpu_filtered(int cpu_now) {
 
 /**
  * 发布临时停止状态到 TEMP_STOP_FLAG_PATH（daemon 写 / 模块读）。
- * 单行 "1\n" 或 "0\n"；每次控制周期重写以刷新 mtime（模块按 mtime≤15s 判新鲜）。
- * @return 1=写入成功，0=失败
+ * 单行 "1\n" 或 "0\n"。生效态（1）仍每控制周期重写以刷新 mtime——模块按 mtime≤15s 判新鲜；
+ * 关闭态（0）只在值变化时写一次：模块对内容非 1 一律按 0 处理，不依赖其 mtime。
+ * @return 1=写入成功（或关闭态已写过、无需重复），0=失败
  */
 static int publish_temp_stop_state(void) {
+    static int published = -1;   // 上次写出的值（-1=尚未写过，首轮必写一次）
+    int value = g_cfg.temp_stop_enabled ? 1 : 0;
+    if (value == 0 && published == 0) return 1;   // 默认关闭态：跳过 truncate+write+chmod
     FILE *f = fopen(TEMP_STOP_FLAG_PATH, "w");
     if (!f) return 0;
-    fputs(g_cfg.temp_stop_enabled ? "1\n" : "0\n", f);
+    fputs(value ? "1\n" : "0\n", f);
     fclose(f);
     chmod(TEMP_STOP_FLAG_PATH, 0666);
+    published = value;
     return 1;
 }
 
@@ -4603,10 +4609,15 @@ static int writeback_temp_stop_disabled(const char *path) {
 static void maintain_temp_stop(void) {
     static int temp_stop_active_last = 0;   // 上次是否处于停止态（只用于状态切换日志）
     static int temp_stop_writeback_pending = 0;   // 重启后写回 0 失败：本地已恢复控制，逐轮重试写回
+    static int boot_marker_removed = 0;   // 关闭态已确认拆除开机标记（避免每 5s 一次无效 unlink）
     if (!g_cfg.temp_stop_enabled) {
         // 关闭状态不保留标记：下次开启必须重新记录本次开机标识，
         // 否则上一开机周期留下的旧标记会把新开启误判成「重启后失效」。
-        remove(TEMP_STOP_BOOT_PATH);
+        // 只在「可能仍存在」时删一次；删除失败/不存在都不再逐轮重试（下次启用会重写）。
+        if (!boot_marker_removed) {
+            remove(TEMP_STOP_BOOT_PATH);
+            boot_marker_removed = 1;
+        }
         if (temp_stop_active_last) {
             // 恢复控制：把限速起点重置为设备当前状态，并播种 PID 基准（总目标=基准）。
             // 起点优先取实际运行档 COLD_RUN：设定回显可能高于实际运行档，按回显会走出长下坡。
@@ -4631,10 +4642,11 @@ static void maintain_temp_stop(void) {
             if (stat(config_path, &mst) == 0) config_mtime = mst.st_mtime;
             write_log("临时停止 失效写回完成（UI_TEMP_STOP=0）");
         }
-        publish_temp_stop_state();   // 未启用：发布 0（同时刷新 mtime）
+        publish_temp_stop_state();   // 未启用：发布 0（值已写过则内部跳过重写）
         return;
     }
 
+    boot_marker_removed = 0;   // 生效态：标记可能存在，之后转关闭时需再拆一次
     char boot_id[64];
     int boot_ok = read_first_line(KERNEL_BOOT_ID_PATH, boot_id, sizeof(boot_id));
     char marker[64];
@@ -5909,22 +5921,45 @@ static int webui_batt_now = -1;
 static int webui_cpu_now = -1;
 static int webui_conn_ok = 0;
 
+/** 本拍是否已采电池/CPU 温度（0=断联跳过；5s 控制块在连接恢复时据此补采一次） */
+static int temps_sampled_tick = 0;
+
 /**
- * 每 1 秒采集一次（电池/CPU/散热器回传），更新缓存并留一份本拍快照。
- * 采集必须排在 5s 控制块之前：控制块直接用这里的缓存，且断联时也要照常更新缓存。
- * 断联判定（BLE 未连 或 app 进程失活）一并记进 {@link #webui_conn_ok}，写行时再据此留时间空洞。
+ * 采电池/CPU 温度并更新 1s 缓存与 WebUI 快照（保留上次成功值的抗抖语义不变）。
+ * 只在有连接时调用：断联期间二者都没有消费者（PID 与 WebUI 行都不跑）。
  */
-static void sample_webui_inputs(void) {
-    status_seq++;   // 本拍采集序号：read_status_ble_both 只复用同序号的 status 元数据缓存（R40）
-    webui_epoch_now = (long)time(NULL);
+static void sample_temperatures(void) {
     webui_batt_now = read_battery_temp();
     webui_cpu_now  = read_cpu_temp_max();
-    read_cooler_params();   // 更新 cooler_* 全局（热/冷端、实际转速、设定档/运行档制冷）+ app_ble_connected
     // 更新 1s 采集缓存（保留上次成功值抗抖）
     if (webui_batt_now >= 0) cached_batt_raw = webui_batt_now;
     if (batt_temp_updated) batt_changed_since_ctrl = 1;  // 1s 层累积：自上次控制以来值变过
     if (webui_cpu_now  >= 0) cached_cpu_now  = webui_cpu_now;
+}
+
+/**
+ * 每 1 秒采集一次（status 回传 + 连接时采电池/CPU），更新缓存并留一份本拍快照。
+ * 采集必须排在 5s 控制块之前：控制块直接用这里的缓存；status 仍每秒必读（唯一重连入口）。
+ * 断联（BLE 未连 或 app 进程失活）时**跳过电池/CPU 采样**：二者只供 PID 与 WebUI 行，断联都不跑。
+ * 连接恢复当拍先读 status 再当场采样，重连时延不变。断联判定 = webui_conn_ok（app_ble_connected
+ * && is_app_alive）。首次断联仍建一次 CPU zone 名单，避免重连首拍被全量扫描（约 1s）阻塞。
+ */
+static void sample_webui_inputs(void) {
+    status_seq++;   // 本拍采集序号：read_status_ble_both 只复用同序号的 status 元数据缓存（R40）
+    webui_epoch_now = (long)time(NULL);
+    read_cooler_params();   // 先读 status（温度采样不依赖它，重连判定依赖它）+ 更新 cooler_*/app_ble_connected
     webui_conn_ok = app_ble_connected && is_app_alive();
+    temps_sampled_tick = 0;
+    if (!webui_conn_ok) {
+        // 断联：不采温度（保留上次缓存值）；首次仍建 zone 名单，保证重连首拍只读保留 zone
+        if (!cpu_zone_scanned) rescan_cpu_zones();
+        webui_batt_now = -1;
+        webui_cpu_now  = -1;
+        batt_temp_updated = 0;   // 本拍无采样，不产生「温度变化」信号
+        return;
+    }
+    sample_temperatures();
+    temps_sampled_tick = 1;
 }
 
 /**
@@ -6092,6 +6127,7 @@ static void poll_bt_request(void) {
 //   3) OR：当前指纹（path|mtime|size|ino）与上次已处理指纹不同 → 同样重启（防 mtime 被保留）。
 // 同一指纹只重启一次：uiprefs 的 MODULE_RESTART_DONE= 持久记录 + 进程内 handled 双保险。
 #define MODULE_RESTART_MARGIN_SEC 2
+#define MODULE_APK_SCAN_INTERVAL 15   // 模块 APK 扫描周期（秒）：更新检测响应由 ≤5s 变为 ≤15s（+≤10s）
 
 /** /proc/stat 的 btime（开机墙钟秒）；读不到返回 0。 */
 static time_t read_kernel_btime(void) {
@@ -6185,12 +6221,16 @@ static void collect_host_procs(const char *const pkgs[3], struct HostProc procs[
     closedir(d);
 }
 
-/** 每 5s 拍：模块 APK 比宿主主进程新（或指纹变化）→ 重启该宿主。 */
+/** 每 MODULE_APK_SCAN_INTERVAL 秒：模块 APK 比宿主主进程新（或指纹变化）→ 重启该宿主。 */
 static void check_host_module_update(void) {
     static int disabled = 0;          // 未来时间：本 daemon 生命周期内关闭
     static char handled[256] = "";    // 本进程已处理指纹（防同一拍风暴）
     static int btime_warned = 0;
+    static time_t last_scan = 0;      // 上次扫描时刻（单调秒；0=尚未扫描）
     if (disabled || !g_cfg.auto_restart_on_update) return;
+    time_t now_mono = mono_now();
+    if (last_scan != 0 && now_mono - last_scan < MODULE_APK_SCAN_INTERVAL) return;
+    last_scan = now_mono;
 
     struct ModuleApkInfo info;
     if (!module_apk_info(&info) || !info.valid) return;
@@ -6643,10 +6683,11 @@ static int wait_for_device(struct MainCtx *ctx) {
         // 永久挡住启动（无 app → 无设备 → 永远进不了主循环，失效逻辑也就永远跑不到）。
         invalidate_temp_stop_cache();
         maintain_temp_stop();
-        // 等待设备期间无 app 存活则自动拉起上次使用的 app；复用 ARBITRATE_INTERVAL 节流
-        // （与主循环同口径：进程扫描由每 5s 一次降到每 15s 一次，拉起/清理响应上限随之为 15s）
+        // 等待设备期间无 app 存活则自动拉起上次使用的 app；复用仲裁节流。
+        // 本循环即「断联」：拉起总开关关闭时降频到 60s（只剩重复 app 淘汰），开启时保持 15s。
         // 临时停止生效时仲裁照跑，拉起动作由 arbitrate_apps 内部守卫跳过。
-        if (mono_now() - ctx->last_arbitrate >= ARBITRATE_INTERVAL) {
+        int arbitrate_iv = g_cfg.APP_LAUNCH_ENABLED ? ARBITRATE_INTERVAL : ARBITRATE_INTERVAL_OFFLINE;
+        if (mono_now() - ctx->last_arbitrate >= arbitrate_iv) {
             arbitrate_apps();
             ctx->last_arbitrate = mono_now();
         }
@@ -6944,8 +6985,18 @@ static void run_main_loop(struct MainCtx *ctx) {
 
             // 1. 读取双状态文件 + 仲裁
             read_status_ble_both();
-            if (mono_now() - ctx->last_arbitrate >= ARBITRATE_INTERVAL) {
-                arbitrate_apps();  // 双 app 存活仲裁（ARBITRATE_INTERVAL 节流 + 合并扫描，降低 /proc 遍历开销）
+            // 断联暂停温度采样后，若本拍采样被跳过但已有设备连接（含「活动设备断联、另一台在线」
+            // 的切换拍），在控制块消费温度前补采一次，保持「控制周期看到的温度 ≤1s 旧」与改造前一致。
+            // 本块早于 reconnect_align：补采产生的变化标志会被它按原语义清零，行为不变。
+            if (!temps_sampled_tick && (b6_connected || b7_connected)) {
+                sample_temperatures();
+                temps_sampled_tick = 1;
+            }
+            // 断联且自动拉起关闭时，仲裁只剩「淘汰重复 app」，降频到 60s；候选 ≤1 的短路不变。
+            int arbitrate_iv = (!b6_connected && !b7_connected && !g_cfg.APP_LAUNCH_ENABLED)
+                               ? ARBITRATE_INTERVAL_OFFLINE : ARBITRATE_INTERVAL;
+            if (mono_now() - ctx->last_arbitrate >= arbitrate_iv) {
+                arbitrate_apps();  // 双 app 存活仲裁（节流 + 合并扫描，降低 /proc 遍历开销）
                 ctx->last_arbitrate = mono_now();
             }
             DeviceType new_device = select_active_device();
