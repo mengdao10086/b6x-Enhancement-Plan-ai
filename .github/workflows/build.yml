@@ -93,22 +93,6 @@ jobs:
 
       # ── 跨端协议一致性内联断言 ──
       # 不新建脚本（避免与 参数定义/ 的独占范围冲突），就地 grep 两端声明比对。
-      # R2：广播 extra 名与顺序两端一致。权威声明处 = tempctrl.c 的 BROADCAST_EXTRAS[]；
-      #     消费处 = MainHook.java 的 getIntExtra() 序列。两端靠人工保持，本断言是唯一自动防线。
-      - name: 断言广播协议两端一致（R2）
-        run: |
-          C_EXTRAS=$(sed -n '/BROADCAST_EXTRAS\[\] *= *{/,/};/p' lsp模块/daemon/tempctrl.c \
-                     | grep -o '"[^"]*"' | tr -d '"' | paste -sd' ' -)
-          J_EXTRAS=$(grep -o 'getIntExtra("[^"]*"' \
-                     lsp模块/core/src/main/java/com/example/waspwingtempctrl/MainHook.java \
-                     | sed 's/.*getIntExtra("//; s/"$//' | paste -sd' ' -)
-          echo "C  端 BROADCAST_EXTRAS[]: [$C_EXTRAS]"
-          echo "Java 端 getIntExtra()    : [$J_EXTRAS]"
-          [ -n "$C_EXTRAS" ] || { echo "未解析到 C 端 BROADCAST_EXTRAS[]，断言失效"; exit 1; }
-          [ "$C_EXTRAS" = "$J_EXTRAS" ] \
-            || { echo "广播协议漂移：extra 名或顺序两端不一致（权威处见 tempctrl.c 的 BROADCAST_EXTRAS[]）"; exit 1; }
-          echo "OK：extra 名与顺序一致"
-
       # R7：曲线数据行格式的转换符个数须等于 WEBUI_DATA_COLS（同文件相邻两行声明）。
       - name: 断言曲线行格式列数一致（R7）
         run: |

@@ -5,10 +5,8 @@ import android.app.ActivityManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
-import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -79,17 +77,6 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile int debugEnabledCache = -1;
     private static volatile long debugEnabledReadAt = 0;
     private static final long DEBUG_ENABLED_CACHE_MS = 60 * 1000;
-    private static final String ACTION_TEMP_B6 = Protocol.ACTION_TEMP_B6;   // B6X 温控广播
-    private static final String ACTION_TEMP_B7 = Protocol.ACTION_TEMP_B7;   // B7X 温控广播
-    /* protocol-extras-mirror:start （本节由 参数定义/gen_params.py 生成，勿手改；实际调用使用 Protocol 的 EXTRA_* 常量） */
-    // getIntExtra("mode", 0)
-    // getIntExtra("temperature", 0)
-    // getIntExtra("windOC", 0)
-    // getIntExtra("coldOC", 0)
-    // getIntExtra("windLevel", 0)
-    // getIntExtra("modeCustom", 0)
-    // getIntExtra("extra", 0)
-    /* protocol-extras-mirror:end */
     // setRunMode 方法名候选（按 app 类型选；B7X 混淆为 W）
     private static final String[] SET_RUN_MODE_NAMES_B6 = {"setRunMode"};
     private static final String[] SET_RUN_MODE_NAMES_B7 = {"setRunMode", "W"};
@@ -108,7 +95,7 @@ public class MainHook implements IXposedHookLoadPackage {
     // 跟踪"当前有效 gatt"与"已连接 controller 实例"，下发前校验 static 指向。
     private static volatile BluetoothGatt currentValidGatt = null;   // 最近一次 GATT 连接成功的 gatt（断连清空）
     private static final ConcurrentHashMap<Object, BluetoothGatt> connectedControllers = new ConcurrentHashMap<>();
-    private static volatile int lastBcastColdLv = -1, lastBcastRpmLv = -1; // 最近广播下发的目标制冷/风扇（锁死检测基准）
+    private static volatile int lastBcastColdLv = -1, lastBcastRpmLv = -1; // 最近下发的目标制冷/风扇（锁死检测基准）
     private static volatile int stallLastCold = -1, stallLastRpm = -1; // 回传停滞快照（锁死检测）
     private static volatile long dispatchStallSinceMs = 0;             // 回传停滞起点（ms）；0=当前不在停滞态
     private static final long DISPATCH_STALL_TIMEOUT_MS = 15000;       // 回传停滞持续该时长 → 锁死
@@ -154,7 +141,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile long breakerOpenedAtMs = 0;
     private static volatile int breakerProbeCount = 0;        // 熔断期探测次数（进 2h 摘要）
     private static volatile long lastAttemptAt = 0;           // 最近一次连接令时刻（ms；节拍基准）
-    // ---- 最近一条广播参数（分级 1 软重写用；断连期也能重放最新目标）----
+    // ---- 最近一条命令参数（分级 1 软重写用；断连期也能重放最新目标）----
     private static volatile boolean hasLastCmd = false;
     private static volatile int lastCmdMode = 1, lastCmdTemp = 20, lastCmdWindOC = 0,
             lastCmdColdOC = 0, lastCmdWindLevel = 0;
@@ -430,7 +417,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final long BT_SEC_CACHE_MS = 30000;  // 配置缓存时长（避免每 tick 读文件）
     private static final int BT_SEC_DEFAULT = 300;      // 读不到配置时按默认 300（功能开启）
 
-    // ========== 广播接收诊断（每次连接最多 1 对日志） ==========
+    // ========== 命令接收诊断（每次连接最多 1 对日志） ==========
     private static final int DIAG_LOG_MAX_PER_CONN = 1;   // 每次连接最多记录的对数
     private static volatile int diagLogCount = 0;          // 当前连接已记录的对数（markConnected 清零）
     private static volatile int setRunModeLogCount = 0;    // "setRunMode 已下发"当前连接已记录条数（markConnected 清零）
@@ -458,15 +445,12 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile boolean rpmRunFailLogged = false;       // getSpeed 不可用：只打一条
     private static volatile boolean loggedResolveFallback = false;  // resolveWaspWingManager 兜底失败仅记一次（进程内）
     private static volatile boolean skipLogged = false;             // 跳过加载日志：每进程最多一条（原因是合并输出的一条）
-    private static volatile boolean bcastRejectLogged = false;      // 非法广播参数被拒日志：每进程最多一条
-    private static volatile boolean bcastUnknownUidLogged = false;  // 非白名单广播来源留痕：每进程最多一条
+    private static volatile boolean illegalCommandLogged = false;   // 非法命令参数被拒日志：每进程最多一条
     /** 已记录过的 getter 失败键（每键只记一次，避免每秒刷屏）。 */
     private static final Set<String> sGetterFailLogged = new HashSet<>();
 
-    // ========== 智能温控广播接收器 ==========
-    // 接收 tempctrl 发送的 am broadcast，调用 setRunMode 控制散热器
-
-    // 广播参数边界：只防外部伪造/异常值，daemon 正常下发均在范围内。
+    // ========== 控制命令参数边界 ==========
+    // 命令文件 IPC 写入的参数只防异常值，daemon 正常下发均在范围内。
     private static final int BCAST_TEMP_MAX = 60;
     private static final int BCAST_FAN_MAX_B6X = 6000;   // FAN_RPM_RANGE 第二值上限
     private static final int BCAST_FAN_MAX_B7X = 8000;   // B7X_FAN_RPM_MAX
@@ -474,17 +458,17 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final int BCAST_COLD_MAX_B7X = 255;   // B7X_COLD_MAX
 
     /**
-     * 执行一条控制命令（广播与命令文件 IPC 共用）。钳制/背压/日志与广播路径完全一致。
-     * @param source 日志来源（"广播" / "命令文件"）
+     * 执行一条控制命令（命令文件 IPC）。
+     * @param source 日志来源（"命令文件"）
      */
     private static void applyCommand(int mode, int temperature, int windOC, int coldOC,
                                      int windLevel, int modeCustom, int extra,
                                      Context context, String source) {
         try {
-            // 参数钳制：接收器/命令文件都可能被伪造或越界；越界值不得直达 SDK。
+            // 参数钳制：命令文件可能被伪造或越界；越界值不得直达 SDK。
             if (mode != 0 && mode != 1) {
-                if (!bcastRejectLogged) {
-                    bcastRejectLogged = true;
+                if (!illegalCommandLogged) {
+                    illegalCommandLogged = true;
                     XposedBridge.log(TAG + " 忽略非法" + source + " mode=" + mode);
                 }
                 return;
@@ -499,7 +483,7 @@ public class MainHook implements IXposedHookLoadPackage {
             extra = 0;
 
             // 诊断：每次连接最多 1 对——"收到命令参数" + "1s 后散热器实际回传"
-            logDiagOnBroadcast(mode, temperature, windOC, coldOC, windLevel);
+            logDiagOnCommand(mode, temperature, windOC, coldOC, windLevel);
 
             // 最近一条目标（分级 1 软重写用）
             lastCmdMode = mode;
@@ -538,38 +522,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    private static void registerTemperatureReceiver(Context ctx) {
-        try {
-            String action = (appKind == 7) ? ACTION_TEMP_B7 : ACTION_TEMP_B6;
-            IntentFilter filter = new IntentFilter(action);
-            ctx.registerReceiver(new BroadcastReceiver() {
-                @Override
-                public void onReceive(Context context, Intent intent) {
-                    try {
-                        int mode        = intent.getIntExtra(Protocol.EXTRA_MODE, 0);
-                        int temperature = intent.getIntExtra(Protocol.EXTRA_TEMPERATURE, 20);
-                        int windOC      = intent.getIntExtra(Protocol.EXTRA_WIND_OC, 0);
-                        int coldOC      = intent.getIntExtra(Protocol.EXTRA_COLD_OC, 0);
-                        int windLevel   = intent.getIntExtra(Protocol.EXTRA_WIND_LEVEL, 0);
-                        int modeCustom  = intent.getIntExtra(Protocol.EXTRA_MODE_CUSTOM, 0);
-                        int extra       = intent.getIntExtra(Protocol.EXTRA_EXTRA, 0);
-                        // 来源留痕（API 34+ 尽力）：未知 UID 放行并记日志，不拦截正常指令。
-                        noteBroadcastSender(this);
-                        applyCommand(mode, temperature, windOC, coldOC, windLevel,
-                                modeCustom, extra, context, "广播");
-                    } catch (Throwable t) {
-                        XposedBridge.log(TAG + " 广播处理崩溃: " + t);
-                    }
-                }
-            }, filter, Context.RECEIVER_EXPORTED);
-            if (verboseLogAllowed())
-                XposedBridge.log(TAG + " 已注册 SET_TEMPERATURE 广播接收器 (RECEIVER_EXPORTED)");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + " 注册广播接收器失败: " + t.getMessage());
-        }
-    }
-
-    // ========== 命令文件 IPC（daemon → 模块，am 仍为兜底）==========
+    // ========== 命令文件 IPC（daemon → 模块）==========
     // 文件在 /data/local/tmp（与 status/bt_req 同目录，daemon 预建 0666）：
     //   PATH_CMD      一行 "v1 <session> <seq> <mode> <temperature> <windOC> <coldOC> <windLevel> 0 0"
     //   PATH_CMD_ACK  一行 "v1 <session> <seq>"（模块执行后回写）
@@ -625,7 +578,7 @@ public class MainHook implements IXposedHookLoadPackage {
             coldOC = Integer.parseInt(tok[6]);
             windLevel = Integer.parseInt(tok[7]);
         } catch (Throwable t) {
-            return false;   // 未知/残缺字段：不执行、不回确认 → daemon 超时回退 am
+            return false;   // 未知/残缺字段：不执行、不回确认 → daemon 退避重写
         }
         synchronized (IPC_LOCK) {
             if (session == sIpcLastSession && seq <= sIpcLastSeq) {
@@ -642,14 +595,14 @@ public class MainHook implements IXposedHookLoadPackage {
         return true;
     }
 
-    /** 回写确认（v1 session seq）。失败不重试：daemon 超时后会回退 am。 */
+    /** 回写确认（v1 session seq）。失败不重试：daemon 超时后会退避重写命令文件。 */
     private static void writeIpcAck(long session, int seq) {
         try {
             FileOutputStream fos = new FileOutputStream(Protocol.PATH_CMD_ACK);
             fos.write((Protocol.CMD_VERSION + " " + session + " " + seq + "\n").getBytes());
             fos.close();
         } catch (Throwable t) {
-            // 忽略：daemon 的 ack 超时会触发 am 回退
+            // 忽略：daemon 未收到确认时会退避重写命令文件
         }
     }
 
@@ -663,28 +616,6 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {
             // stat 失败：下次再试
-        }
-    }
-
-    /**
-     * 广播来源留痕（不拒绝）：root(0) / system(1000) / shell(2000) / 本进程 直接放行。
-     * 其它 UID 可能是不同 ROM 的 daemon 启动方式（无法在仓库内证明），故只记一条日志、
-     * 不拦截，避免把正常控制指令静默拒掉。{@code getSentFromUid()} 为 API 34+；
-     * 低版本、反射失败或 UID 未知一律不处理。
-     */
-    private static void noteBroadcastSender(BroadcastReceiver receiver) {
-        if (Build.VERSION.SDK_INT < 34) return;
-        try {
-            Object uid = BroadcastReceiver.class.getMethod("getSentFromUid").invoke(receiver);
-            if (!(uid instanceof Integer)) return;
-            int u = (Integer) uid;
-            if (u < 0 || u == 0 || u == 1000 || u == 2000 || u == android.os.Process.myUid()) return;
-            if (!bcastUnknownUidLogged) {
-                bcastUnknownUidLogged = true;
-                XposedBridge.log(TAG + " 广播来源 uid=" + u + " 不在 daemon 白名单，已放行（待真机确认）");
-            }
-        } catch (Throwable ignored) {
-            // 反射失败/方法不存在：不处理来源
         }
     }
 
@@ -735,15 +666,15 @@ public class MainHook implements IXposedHookLoadPackage {
 
     /**
      * 诊断：每次连接最多记录 DIAG_LOG_MAX_PER_CONN 对日志——
-     * ① 立即记"收到广播参数"
+     * ① 立即记"收到命令参数"
      * ② 延迟 1s 记散热器实际回传（验证 setRunMode 已下发且设备响应）
      */
-    private static void logDiagOnBroadcast(final int mode, final int temperature,
+    private static void logDiagOnCommand(final int mode, final int temperature,
                                            final int windOC, final int coldOC, final int windLevel) {
         if (!verboseLogAllowed()) return;   // 连接诊断成功路径：默认关
         if (diagLogCount >= DIAG_LOG_MAX_PER_CONN) return;
         diagLogCount++;
-        XposedBridge.log(TAG + " 收到广播 mode=" + mode + " temp=" + temperature
+        XposedBridge.log(TAG + " 收到命令 mode=" + mode + " temp=" + temperature
                 + " windOC=" + windOC + " coldOC=" + coldOC + " windLv=" + windLevel);
         mainHandler().postDelayed(new Runnable() {
             @Override
@@ -998,10 +929,10 @@ public class MainHook implements IXposedHookLoadPackage {
                 + " heal=" + healLevel + "）");
     }
 
-    /** 分级 1：重发最近一条广播目标（软重写，不断 gatt、不清队列）。 */
+    /** 分级 1：重发最近一条命令目标（软重写，不断 gatt、不清队列）。 */
     private static void resendLatestTarget() {
         if (!hasLastCmd) {
-            XposedBridge.log(TAG + " 软重写跳过: 尚无广播目标");
+            XposedBridge.log(TAG + " 软重写跳过: 尚无命令目标");
             return;
         }
         Object inst = capturedWaspWingMgr;
@@ -1582,7 +1513,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 是否为主进程（唯一应装钩子的进程）。
      *
      * <p>LSPosed 的包级作用域会注入该包的所有进程：B7X 的 {@code :remote}（FloatingWindow
-     * 服务）没有 BLE 连接，却会注册广播接收器并每秒以 {@code BLE=0} 覆盖主进程写的 status
+     * 服务）没有 BLE 连接，却会每秒以 {@code BLE=0} 覆盖主进程写的 status
      * 文件，daemon 因此间歇判断联。判据以 {@code lpparam.isFirstApplication} 为准；
      * 旧框架无 processName 时兼容放行。注意 {@code lpparam.packageName} 在 fork 子进程里是
      * 父进程包名（实测 WebView 沙箱会把它写成 {@code com.google.android.webview} 等），
@@ -1666,7 +1597,7 @@ public class MainHook implements IXposedHookLoadPackage {
         String processName = lpparam.processName;
         String pkg = packageOf(processName, lpparam.packageName);
 
-        // 只处理主进程：子进程（如 B7X 的 :remote）不注册接收器、不起状态写线程，
+        // 只处理主进程：子进程（如 B7X 的 :remote）不注册命令文件监听、不起状态写线程，
         // 否则会与主进程抢写同一 status 文件（BLE=0 覆盖连接状态）。
         // 两项判定可能同时不成立，合并成一条跳过日志（分开打会得到两条实质相同的结论）。
         boolean mainProcess = isMainProcess(lpparam);
@@ -1718,7 +1649,7 @@ public class MainHook implements IXposedHookLoadPackage {
         hookSyncConnectedController(lpparam);         // static controller 同步到已连接实例（仅 B6X）
         hookGattConnectTimeoutClose(lpparam);         // 加固一：连接超时补 gatt.close（双设备）
         if (appKind == 7) hookB7Obfuscated(lpparam);     // c0.s1 + 混淆适配（仅 B7X）
-        hookApplicationCreate(lpparam);               // 广播接收器 + 定时状态写入（双设备）
+        hookApplicationCreate(lpparam);               // 命令文件监听 + 定时状态写入（双设备）
         hookAutoLaunch(lpparam);                      // 自动拉起标志 → Activity 后台化（双设备）
         hookBackToBackground(lpparam);                // 返回退出 → 收进后台而非退出（双设备）
     }
@@ -2962,8 +2893,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     protected void afterHookedMethod(MethodHookParam param) {
                         Context ctx = (Context) param.thisObject;
                         appContext = ctx;      // 存下宿主 Context，供权限探测等使用
-                        registerTemperatureReceiver(ctx);
-                        registerIpcCommandObserver();   // 命令文件 IPC（am 仍为兜底）
+                        registerIpcCommandObserver();   // 命令文件 IPC
                         restoreLastDevice();   // 冷启动恢复上次设备引用，后台重连自动接管
                         startPeriodicStatusWrite();
                     }

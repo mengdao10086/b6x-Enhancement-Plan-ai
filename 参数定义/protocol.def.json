@@ -45,14 +45,6 @@
       {"name": "HEAL_LEVEL", "const": "STF_HEAL_LEVEL", "desc": "连接恢复分级：0=正常,1=30s告警,2=60s软恢复,3=90s强断"}
     ]
   },
-  "broadcast": {
-    "sourceNote": "am broadcast 下发协议。action 两端同名；extra 名与顺序必须一致（顺序也是 send_am_broadcast 的取值顺序）。",
-    "actions": [
-      {"id": "b6", "value": "com.flydigi.SET_TEMPERATURE", "cConst": "BROADCAST_ACTION_B6X", "javaConst": "ACTION_TEMP_B6"},
-      {"id": "b7", "value": "com.flydigi.SET_TEMPERATURE_B7", "cConst": "BROADCAST_ACTION_B7X", "javaConst": "ACTION_TEMP_B7"}
-    ],
-    "extras": ["mode", "temperature", "windOC", "coldOC", "windLevel", "modeCustom", "extra"]
-  },
   "coldmax": {
     "field": "COLD_MAX=",
     "sourceNote": "tempctrl_coldmax 单行字段前缀；daemon 写、app 读。"

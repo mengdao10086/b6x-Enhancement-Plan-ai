@@ -61,7 +61,7 @@
 // ======================== 运行模式与参数映射 ========================
 //
 // 本实现固定下发 mode=1（固定功率）：不用 mode=0 的理由见 逻辑说明.md「实测说明」；
-// setRunMode 参数序、mode 取值与参数映射见 README「广播协议」（唯一规范处）。
+// setRunMode 参数序、mode 取值与参数映射见 README「命令文件 IPC 协议」（唯一规范处）。
 
 // ======================== 常量与边界 ========================
 #define COLD_MIN             1
@@ -221,8 +221,6 @@ struct TempCfg {
     // 声明点必须在 load_config 之前（那里第一遍读它）；实现与其余状态在文件末尾的「看门狗反向保活」小节。
     // 默认开：默认值来源、审计口径与"旧值优先"见 逻辑说明.md「看门狗反向保活」；判活口径与拉起方式同见该节。
     int wd_keepalive_enabled;    // WD_KEEPALIVE：1=守护进程反过来看护 service.d 看门狗（默认 1=开）
-    // IPC_ENABLED：1=优先命令文件 IPC（模块直接读取），0=完全走 am 广播（默认 1）
-    int ipc_enabled;
     // BT_AUTO_ENABLE_SEC：两次自动开蓝牙最小间隔（秒，默认 300，0=关闭）
     int bt_auto_enable_sec;
 };
@@ -300,7 +298,6 @@ static struct TempCfg g_cfg = {
     .temp_stop_enabled = 0,
     .back_hide_enabled = 1,
     .wd_keepalive_enabled = 1,
-    .ipc_enabled = 1,
     .bt_auto_enable_sec = 300,
 };
 
@@ -321,17 +318,6 @@ static struct TempCfg g_cfg = {
 #define WEBUI_DATA_COLS       12
 #define WEBUI_ROW_FMT         "%ld,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n"
 
-/* 广播 extra 名单（action 宏在 protocol_generated.h）；须与 Java Protocol.java 一致 */
-static const char *const BROADCAST_EXTRAS[] = {
-    "mode",
-    "temperature",
-    "windOC",
-    "coldOC",
-    "windLevel",
-    "modeCustom",
-    "extra",
-};
-#define BROADCAST_EXTRAS_N  ((int)(sizeof(BROADCAST_EXTRAS) / sizeof(BROADCAST_EXTRAS[0])))
 /* protocol-const:end */
 
 /** 确保私有目录存在。只 mkdir 这一层（父目录须由 installd 创建并打标签、不可 root 抢建），
@@ -395,8 +381,8 @@ static int ramp_step_rpm    = 0;       // 每份风扇步长（正数）
 static int ramp_step_cold   = 0;       // 每份制冷步长（正数）
 static int ramp_target_rpm  = 0;       // 本轮风扇目标（已取整的出值）
 static int ramp_mode = 1, ramp_target_temp = 5, ramp_wl = 0;   // 本轮下发参数
-static int sent_rpm  = -1;             // 最近一次实际广播的风扇值（拆分起点；-1=未知）
-static int sent_cold = -1;             // 最近一次实际广播的制冷值（拆分起点；-1=未知）
+static int sent_rpm  = -1;             // 最近一次实际下发的风扇值（拆分起点；-1=未知）
+static int sent_cold = -1;             // 最近一次实际下发的制冷值（拆分起点；-1=未知）
 
 /**
  * 平滑下发的生效份数：RAMP_DISPATCH 钳制到 1~RAMP_MAX_SLOTS（0=关闭时按 1 处理，定时器仍按
@@ -663,7 +649,7 @@ static int hot_derate = 0;               // 当前削减量（相对配置上限
 static int hot_derate_cooldown = 0;      // 削减冷却剩余周期（独立）
 static int hot_recover_cooldown = 0;     // 恢复冷却剩余周期（独立）
 
-// ======================== 广播发送去重缓存 ========================
+// ======================== 下发去重缓存 ========================
 // --- 发送去重缓存 ---
 static int last_bcast_valid = 0;
 static int last_mode = -1;
@@ -1383,9 +1369,6 @@ static int config_apply_prepass_key(struct PrepassCfg *out, const char *key, con
         // 反向保活开关：与 UI_BACK_HIDE 同理必须在第一遍读掉（它是基础设施，不受 PERF/DEBUG/SYSFS 层开关管辖，
         // 三层全关时本函数会提前 return，那时也必须已生效）。
         if (out) g_cfg.wd_keepalive_enabled = (atoi(val_str) != 0);
-    } else if (strcmp(key, "IPC_ENABLED") == 0) {
-        // 命令文件 IPC 开关：与 WD_KEEPALIVE 同理必须在第一遍读掉（基础设施开关，不受层开关管辖）。
-        if (out) g_cfg.ipc_enabled = (atoi(val_str) != 0);
     } else if (strcmp(key, "BT_AUTO_ENABLE_SEC") == 0) {
         // 断连自动开蓝牙间隔（秒，0=关闭）：同 UI_BACK_HIDE，必须第一遍读掉以便转写进 uiprefs。
         if (out) g_cfg.bt_auto_enable_sec = clamp(atoi(val_str), 0, 3600);
@@ -3146,11 +3129,6 @@ static void pid_seed_from_device(const char *reason, int prio) {
               (int)lroundf(pid_kdp * range), (int)lroundf(ki * range), reason);
 }
 
-// ======================== 广播协议（须与 MainHook.java 侧一致） ========================
-// Action / extra 名单由上方 protocol-const 区块生成（唯一手写处 protocol.def.json）；
-// 完整协议见 README「广播协议」（唯一规范处）。
-#define BROADCAST_VAL_MAX   12   // 整型 extra 字符串缓冲（int 最长 11 字符 + NUL）
-
 // 外部命令（dumpsys/am/pm/svc）单次执行上限：正常 100~300ms，5s 已远超；挂死时按此界限回收。
 #define CMD_TIMEOUT_SEC     5
 #define CMD_KILL_GRACE_SEC  1   // SIGTERM 后等子进程自行退出的宽限，仍未退则 SIGKILL
@@ -3240,121 +3218,30 @@ static int wait_child_timeout(pid_t pid, int *out_status, int timeout_sec) {
     return 1;
 }
 
-// ---- 非阻塞广播：fork 后不等待，由主循环每拍回收 ----
-// 每秒一条时同步 wait 会把 1s 节拍拖到 1.5~2s，故改异步；错误日志在回收时补记。
-#define AM_PENDING_MAX 8
-static pid_t  am_pending_pid[AM_PENDING_MAX];
-static time_t am_pending_at[AM_PENDING_MAX];
-static int    am_pending_n = 0;
-
-/** 回收已结束的 am 子进程；未退出的超过 3 秒强杀，日志口径与原同步等待一致。 */
-static void reap_am_children(void) {
-    time_t now = mono_now();   // 3 秒回收界限用单调时钟
-    for (int i = 0; i < am_pending_n; ) {
-        int status = 0;
-        pid_t r = waitpid(am_pending_pid[i], &status, WNOHANG);
-        if (r == 0) {
-            if (now - am_pending_at[i] < 3) { i++; continue; }
-            kill(am_pending_pid[i], SIGKILL);
-            waitpid(am_pending_pid[i], NULL, 0);
-            write_log("am broadcast 超时");
-        } else if (r > 0) {
-            if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
-                write_log("am broadcast 失败：退出码 %d（广播未送达）", WEXITSTATUS(status));
-            else if (WIFSIGNALED(status))
-                write_log("am broadcast 异常终止：信号 %d", WTERMSIG(status));
-        }
-        am_pending_pid[i] = am_pending_pid[--am_pending_n];
-        am_pending_at[i]  = am_pending_at[am_pending_n];
-    }
-}
-
-// ======================== 广播下发（am broadcast） ========================
-/**
- * 通过 am broadcast 下发控制参数到 LSPosed 模块（fork+exec，非阻塞）
- */
-static void send_am_broadcast(int mode, int target, int windOC, int coldOC, int windLevel) {
-    // 最后一道冷值钳制：冷值绝不越界进入 0x23 槽/广播冷值。
-    int cold_cap = (active_device == DEVICE_B7X) ? B7X_COLD_MAX : COLD_MAX;
-    if (coldOC > cold_cap) coldOC = cold_cap;
-    if (coldOC < 0) coldOC = 0;
-    // 取值顺序必须与 BROADCAST_EXTRAS 一致（前 5 项来自形参，第 6/7 项固定 0）
-    const int vals[BROADCAST_EXTRAS_N] = { mode, target, windOC, coldOC, windLevel, 0, 0 };
-    char v_s[BROADCAST_EXTRAS_N][BROADCAST_VAL_MAX];
-    for (int i = 0; i < BROADCAST_EXTRAS_N; i++)
-        snprintf(v_s[i], sizeof(v_s[i]), "%d", vals[i]);
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        write_log("fork 失败，跳过下发");
-        return;
-    }
-    if (pid == 0) {
-        int fd = open("/dev/null", O_WRONLY);
-        if (fd >= 0) {
-            dup2(fd, STDOUT_FILENO);
-            dup2(fd, STDERR_FILENO);
-            close(fd);
-        }
-        // 根据当前控制的设备选择广播 Action
-        const char *action = (active_device == DEVICE_B7X)
-            ? BROADCAST_ACTION_B7X
-            : BROADCAST_ACTION_B6X;
-        // 用绝对路径 execv（不依赖 PATH；execlp 会静默失败）；argv 由 extra 名单驱动，避免形参序与 --ei 序错位。
-        char *argv[6 + 3 * BROADCAST_EXTRAS_N + 1];
-        int ai = 0;
-        argv[ai++] = (char *)"am";
-        argv[ai++] = (char *)"broadcast";
-        argv[ai++] = (char *)"--user";
-        argv[ai++] = (char *)"0";
-        argv[ai++] = (char *)"-a";
-        argv[ai++] = (char *)action;
-        for (int i = 0; i < BROADCAST_EXTRAS_N; i++) {
-            argv[ai++] = (char *)"--ei";
-            argv[ai++] = (char *)BROADCAST_EXTRAS[i];
-            argv[ai++] = v_s[i];
-        }
-        argv[ai] = NULL;
-        execv(AM_BIN, argv);
-        _exit(127);
-    }
-    // 父进程：不等待，登记后立即返回；退出状态由 reap_am_children 在主循环每拍回收。
-    reap_am_children();
-    if (am_pending_n >= AM_PENDING_MAX) {   // 池满：强杀最旧一条，避免无限堆积
-        kill(am_pending_pid[0], SIGKILL);
-        waitpid(am_pending_pid[0], NULL, 0);
-        am_pending_pid[0] = am_pending_pid[--am_pending_n];
-        am_pending_at[0]  = am_pending_at[am_pending_n];
-    }
-    am_pending_pid[am_pending_n] = pid;
-    am_pending_at[am_pending_n]  = mono_now();
-    am_pending_n++;
-    debug_log(g_cfg.debug_exec, "am broadcast 已派发 mode=%d target=%d windOC=%d coldOC=%d windLevel=%d",
-              mode, target, windOC, coldOC, windLevel);
-}
-
-// ======================== 命令文件 IPC（模块直读；am 保留为兜底） ========================
+// ======================== 命令文件 IPC（模块直读，唯一下发通道） ========================
 // 协议：命令文件一行 `v1 <session> <seq> <mode> <temperature> <windOC> <coldOC> <windLevel> 0 0\n`；
 // 确认文件一行 `v1 <session> <seq>\n`（钩子读完并执行后回写）。
 // cmd/cmd.tmp/cmd_ack 由 daemon 在 /data/local/tmp 预建 0666（与 status/bt_req 同口径）；daemon 写
 // tmp 后 rename 到 cmd，钩子读 cmd、写 ack。rename 使读者只看到完整内容。
-// 回退：tmp 打不开/未确认超时 → 本条走 am；连续失败达阈值后停用一段时间，期间全走 am，到期自动重试。
-// 命令是绝对目标（非增量），丢中间份不会累积错误，最终目标仍会由后续份或 am 补上。
-#define IPC_ACK_TIMEOUT_MS   1500   // 钩子 FileObserver 通常 <50ms；最坏 1s 兜底轮询 + 处理，1500ms 留余量且 < 下发间隔 1667ms
-#define IPC_FAIL_STREAK_MAX  3      // 连续 3 次（≈一个 5s 控制周期）失败才停用，避免抖动
-#define IPC_RETRY_MS         300000 // 停用 5 分钟后重试（与看门狗拉起冷却同量级）
+// 可靠性：命令是绝对目标（非增量）；未确认时按退避用**同一 seq** 重写命令文件，促使模块重新读取
+// 并确认。同 seq 让模块去重（已执行过的不再执行）；永不因模块短暂无响应而丢弃命令。
+#define IPC_RETRY_MIN_MS     1500    // 首次重写间隔（≈原 ACK 超时）
+#define IPC_RETRY_MAX_MS     30000   // 退避上限
+#define IPC_RETRY_LOG_MS     60000   // 重试日志最小间隔
 
 static long long ipc_session = 0;          // 本次 daemon 启动的会话号（时间+pid），模块据此跨重启去重
 static unsigned int ipc_seq = 0;           // 本进程内单调序号
-static unsigned int ipc_pending_seq = 0;   // 已写未确认的序号（0=无）
-static long long ipc_pending_at_ms = 0;
-static int ipc_fail_streak = 0;
-static long long ipc_disabled_until_ms = 0;
-static int ipc_fallback_logged = 0;
+static unsigned int ipc_pending_seq = 0;   // 待确认序号（0=无）
+static int ipc_has_pending = 0;            // 是否有未确认命令
+static long long ipc_pending_at_ms = 0;    // 上次写入时刻
+static long long ipc_retry_delay_ms = 0;   // 当前重写退避
+static long long ipc_retry_logged_ms = 0;  // 重试日志节流
+// 待确认命令内容：重写用（绝对目标，与 seq 一起构成完整命令）
+static int ipc_pm, ipc_pt, ipc_pwo, ipc_pco, ipc_pwl;
 
-/** 读确认文件；模块确认了当前或更新的序号则清除待确认并复位失败计数。 */
+/** 读确认文件；模块确认了当前或更新的序号则清除待确认并复位退避。 */
 static void ipc_poll_ack(void) {
-    if (ipc_pending_seq == 0) return;
+    if (!ipc_has_pending) return;
     FILE *f = fopen(PROTO_PATH_CMD_ACK, "r");
     if (!f) return;
     char line[96], ver[8];
@@ -3364,67 +3251,79 @@ static void ipc_poll_ack(void) {
             && sscanf(line, "%7s %lld %u", ver, &sess, &seq) == 3
             && strcmp(ver, PROTO_CMD_VERSION) == 0
             && sess == ipc_session && seq >= ipc_pending_seq) {
+        ipc_has_pending = 0;
         ipc_pending_seq = 0;
-        ipc_fail_streak = 0;
-        ipc_fallback_logged = 0;
+        ipc_retry_delay_ms = 0;
+        ipc_retry_logged_ms = 0;
     }
     fclose(f);
 }
 
-/** 原子写命令文件；成功返回 0 并登记待确认序号。 */
-static int ipc_write_command(int mode, int target, int windOC, int coldOC, int windLevel) {
+/** 原子写命令文件（指定序号）。返回 0=已落盘。 */
+static int ipc_write_seq(unsigned int seq, int mode, int target, int windOC, int coldOC, int windLevel) {
     int fd = open(PROTO_PATH_CMD_TMP, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);   // /data/local/tmp，daemon 自建
     if (fd < 0) return -1;
-    unsigned int seq = ++ipc_seq;
     char buf[192];
     int n = snprintf(buf, sizeof(buf), "%s %lld %u %d %d %d %d %d 0 0\n",
                      PROTO_CMD_VERSION, ipc_session, seq, mode, target, windOC, coldOC, windLevel);
     ssize_t w = (n > 0 && n < (int)sizeof(buf)) ? write(fd, buf, (size_t)n) : -1;
     close(fd);
     if (w != n) return -1;
-    if (rename(PROTO_PATH_CMD_TMP, PROTO_PATH_CMD) != 0) return -1;
-    ipc_pending_seq = seq;
-    ipc_pending_at_ms = mono_ms();
-    return 0;
+    return rename(PROTO_PATH_CMD_TMP, PROTO_PATH_CMD) == 0 ? 0 : -1;
 }
 
-/** 记录一次 IPC 失败；达阈值则停用一段时间并打一条日志。 */
-static void ipc_note_failure(long long now) {
-    if (++ipc_fail_streak >= IPC_FAIL_STREAK_MAX) {
-        ipc_disabled_until_ms = now + IPC_RETRY_MS;
-        ipc_fail_streak = 0;
-        if (!ipc_fallback_logged) {
-            ipc_fallback_logged = 1;
-            write_log("命令文件 IPC 连续失败，回退 am 广播 %d 秒", IPC_RETRY_MS / 1000);
-        }
+/** 登记一条新命令（分配新序号）并立即尝试写入；写失败也保留待确认，由 1s 服务重试。 */
+static void dispatch_command(int mode, int target, int windOC, int coldOC, int windLevel) {
+    // 最后一道冷值钳制：冷值绝不越界进入 0x23 槽/命令文件。
+    int cold_cap = (active_device == DEVICE_B7X) ? B7X_COLD_MAX : COLD_MAX;
+    if (coldOC > cold_cap) coldOC = cold_cap;
+    if (coldOC < 0) coldOC = 0;
+    ipc_poll_ack();
+    // 目标未变且仍在待确认：不重复写，交给重试服务（避免每次控制周期多一次 rename）
+    if (ipc_has_pending
+            && ipc_pm == mode && ipc_pt == target && ipc_pwo == windOC
+            && ipc_pco == coldOC && ipc_pwl == windLevel) {
+        return;
     }
+    unsigned int seq = ++ipc_seq;
+    ipc_pm = mode; ipc_pt = target; ipc_pwo = windOC; ipc_pco = coldOC; ipc_pwl = windLevel;
+    ipc_pending_seq = seq;
+    ipc_has_pending = 1;
+    ipc_pending_at_ms = mono_ms();
+    ipc_retry_delay_ms = IPC_RETRY_MIN_MS;
+    ipc_retry_logged_ms = 0;
+    ipc_write_seq(seq, mode, target, windOC, coldOC, windLevel);
+    debug_log(g_cfg.debug_exec, "命令文件 IPC 已写 seq=%u mode=%d target=%d windOC=%d coldOC=%d windLevel=%d",
+              seq, mode, target, windOC, coldOC, windLevel);
 }
 
 /**
- * 下发一条控制命令：优先 IPC；不可用（关闭/停用/超时/写失败）时回退 am。
- * send_am_broadcast 原路径保留不动，本函数只在其前加选择层。
+ * 每 1s 服务待确认命令：超时未确认则用同一 seq 重写（模块去重，不会重复执行），
+ * 退避从 IPC_RETRY_MIN_MS 翻倍到 IPC_RETRY_MAX_MS，永不丢弃。
  */
-static void dispatch_command(int mode, int target, int windOC, int coldOC, int windLevel) {
-    if (!g_cfg.ipc_enabled) {
-        send_am_broadcast(mode, target, windOC, coldOC, windLevel);
-        return;
-    }
+static void ipc_service_pending(void) {
+    if (!ipc_has_pending) return;
     ipc_poll_ack();
+    if (!ipc_has_pending) return;
     long long now = mono_ms();
-    if (now < ipc_disabled_until_ms) {
-        send_am_broadcast(mode, target, windOC, coldOC, windLevel);
-        return;
+    if (now - ipc_pending_at_ms < ipc_retry_delay_ms) return;
+    ipc_write_seq(ipc_pending_seq, ipc_pm, ipc_pt, ipc_pwo, ipc_pco, ipc_pwl);
+    ipc_pending_at_ms = now;
+    if (ipc_retry_delay_ms < IPC_RETRY_MAX_MS) {
+        ipc_retry_delay_ms *= 2;
+        if (ipc_retry_delay_ms > IPC_RETRY_MAX_MS) ipc_retry_delay_ms = IPC_RETRY_MAX_MS;
     }
-    // 上一条超时未确认：本条直接回退，避免继续往死通道里写
-    if (ipc_pending_seq != 0 && now - ipc_pending_at_ms > IPC_ACK_TIMEOUT_MS) {
-        ipc_pending_seq = 0;
-        ipc_note_failure(now);
-        send_am_broadcast(mode, target, windOC, coldOC, windLevel);
-        return;
+    if (ipc_retry_logged_ms == 0 || now - ipc_retry_logged_ms >= IPC_RETRY_LOG_MS) {
+        ipc_retry_logged_ms = now;
+        write_log("命令文件 IPC 未确认，seq=%u 已重写（模块未启动或未回确认）", ipc_pending_seq);
     }
-    if (ipc_write_command(mode, target, windOC, coldOC, windLevel) == 0) return;
-    ipc_note_failure(now);
-    send_am_broadcast(mode, target, windOC, coldOC, windLevel);
+}
+
+/** 丢弃待确认命令（设备切换时用：旧目标不再适用，新目标由后续控制周期下发）。 */
+static void ipc_reset_pending(void) {
+    ipc_has_pending = 0;
+    ipc_pending_seq = 0;
+    ipc_retry_delay_ms = 0;
 }
 
 // ======================== 速率限制与下发去重判定 ========================
@@ -3709,7 +3608,7 @@ static int is_screen_awake(void) {
             close(devnull);
         }
         char *argv[] = { (char *)"dumpsys", (char *)"power", NULL };
-        execv(DUMPSYS_BIN, argv);   // 绝对路径，不依赖 PATH（同 am 广播那条的做法）
+        execv(DUMPSYS_BIN, argv);   // 绝对路径，不依赖 PATH（同其它外部命令的做法）
         _exit(127);
     }
 
@@ -5373,7 +5272,7 @@ static int compute_fan_target(void) {
 }
 
 /**
- * 直接下发 AT 广播（PID 模式使用）
+ * 直接下发控制目标（PID 模式使用）
  * 通过 should_skip_dispatch 用 last_* 缓存去重
  * 返回 1=已发送，0=跳过（无变化）
  */
@@ -5385,7 +5284,7 @@ static int apply_gear_direct(int mode, int target,
         return 0;
     }
 
-    // 纯下发：制冷限速与风扇目标已由 rate_limited_execute 完成，此处只去重/日志/广播
+    // 纯下发：制冷限速与风扇目标已由 rate_limited_execute 完成，此处只去重/日志/写命令文件
 
     // ---- 热端过温边界钳制（去重前生效；不同步 actual_cold，风扇由 actual_cold 推算保持高转速散热）----
     int cold_pre_clamp = cold;
@@ -6886,7 +6785,7 @@ static int wait_timer_events(int tfd_tick, int tfd_dispatch, int *tick_due, int 
     if ((fds[0].revents & (POLLERR | POLLNVAL))
             || (nfds > 1 && (fds[1].revents & (POLLERR | POLLNVAL)))) {
         // 定时器 fd 异常：tick 与 dispatch 都按 1s 粗节拍处理（dispatch 不能停摆，
-        // 否则已登记的本轮目标永远不广播）。持续异常只记一条。
+        // 否则已登记的本轮目标永远不下发）。持续异常只记一条。
         static int poll_err_logged = 0;
         if (!poll_err_logged) {
             write_log("定时器 fd 异常（tick=0x%x dispatch=0x%x），退化为 1s 节拍",
@@ -7003,7 +6902,7 @@ static void run_main_loop(struct MainCtx *ctx) {
             if (disp_due) ramp_tick();
             continue;
         }
-        reap_am_children();   // 每拍回收，断联 continue 的拍也不漏
+        ipc_service_pending();   // 每拍服务未确认命令（退避重写，不丢命令）
         sample_webui_inputs();   // 每 1s 采集（控制块用新鲜缓存；写行在 5s 控制块之后）
         write_coldmax_hint(); // 每 1s 核对生效制冷上限，变了才写给 app（定 KI 曲线横轴）
         poll_bt_request();    // 每 1s 查开蓝牙请求，有新请求才执行一次命令链
@@ -7070,6 +6969,7 @@ static void run_main_loop(struct MainCtx *ctx) {
                               device_tag_of(active_device),
                               device_tag_of(new_device));
                     active_device = new_device;
+                    ipc_reset_pending();   // 旧设备的待确认目标作废，新目标由后续控制周期下发
                     update_active_limits();
                     read_cooler_params();
                     reconnect_align();

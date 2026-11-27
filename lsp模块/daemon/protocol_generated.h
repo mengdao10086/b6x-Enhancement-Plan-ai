@@ -22,10 +22,6 @@
 #define STF_LINK_AGE_MS      "LINK_AGE_MS="
 #define STF_HEAL_LEVEL       "HEAL_LEVEL="
 
-/* 广播 action（与 Java Protocol.ACTION_* 同值） */
-#define BROADCAST_ACTION_B6X "com.flydigi.SET_TEMPERATURE"
-#define BROADCAST_ACTION_B7X "com.flydigi.SET_TEMPERATURE_B7"
-
 /* 路径与文件名（R10：core/daemon/脚本三方同源） */
 #define PROTO_PATH_STATUS_B6        "/data/local/tmp/tempctrl_b6x.status"
 #define PROTO_PATH_STATUS_B7        "/data/local/tmp/tempctrl_b7x.status"

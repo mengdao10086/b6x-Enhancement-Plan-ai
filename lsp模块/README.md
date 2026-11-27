@@ -12,7 +12,7 @@
 - **一键部署守护进程**：C 守护程序（`daemon/tempctrl.c`）随 APK 打包，装好 APK 后在状态页一键部署，**无需刷 Magisk 模块**；配置与日志存 APK 私有目录，卸载即清
 - **BLE 修复**：修复 Android 16 上飞智散热器工具（B6X + B7X）无法连接的 4 层连环 Bug（[完整修复历程](../参考资料/完整修复历程.md)）
 - **双设备支持**：自动检测包名选择飞智散热器开发者工具（别名：老 app，`com.flydigi.waspwing.experimental`，键名沿用 `B6X_OLD`）、B6 B6X 超频工具 V2（别名：新 app，`com.flydigi.waspwing.experimentanliuliu`，键名沿用 `B6X_NEW`）或 B7X 游戏厅 farsef（`com.fdg.flashplay.farsef`）钩子集，B7X WaspWingManager 混淆名 `t9.j` 自动 fallback
-- **双广播接口**：接收 `com.flydigi.SET_TEMPERATURE`（B6X）或 `com.flydigi.SET_TEMPERATURE_B7`（B7X）广播，将参数转发到对应 SDK 的 `setRunMode()`
+- **命令文件 IPC 下发**：守护进程把控制命令写入 `/data/local/tmp/tempctrl_cmd`（`rename` 原子写），模块用 `FileObserver` + 1s 轮询直读并转发到对应 SDK 的 `setRunMode()`，不再启动 `am` 进程
 - **双 status 文件心跳**：每 1 秒写入 BLE 状态及散热器运行参数到 `/data/local/tmp/tempctrl_b6x.status` / `tempctrl_b7x.status`，含 `CONNECTED_AT` 时间戳供仲裁
 - **CPU 占用修复**：修复 DefaultDispatcher 线程空队列忙等导致的 100% CPU 占用
 - **上次设备持久化 + 启动自动连接**：连接时保存散热器 MAC，app 冷启动后自动恢复并重连，无需手动点"开始设置"；配合守护进程自动拉起（`b6x_auto_launch` 标志）实现拉起即连、自动后台化
@@ -31,39 +31,45 @@
 
 ---
 
-## 广播协议
+## 命令文件 IPC 协议
+
+守护进程不再使用 `am broadcast`，控制命令全部经命令文件下发（写入临时文件后 `rename` 原子替换，模块直读）。
 
 ### 接口
 
-| 设备 | Action |
-|------|--------|
-| B6X | `com.flydigi.SET_TEMPERATURE` |
-| B7X | `com.flydigi.SET_TEMPERATURE_B7` |
+| 文件 | 方向 | 说明 |
+|------|------|------|
+| `/data/local/tmp/tempctrl_cmd` | daemon → 模块 | 命令（模块读取后执行） |
+| `/data/local/tmp/tempctrl_cmd.tmp` | daemon | 原子写临时文件 |
+| `/data/local/tmp/tempctrl_cmd_ack` | 模块 → daemon | 确认（`v1 <session> <seq>`） |
 
-> 模块自动根据 `deviceType`（由 `handleLoadPackage` 的包名判断）选择对应 Action。两个 Action 参数格式相同。
+### 命令格式
 
-### 参数
+命令行 `v1 <session> <seq> <mode> <temperature> <windOC> <coldOC> <windLevel> 0 0`（空格分隔）：
 
-| Extra | 类型 | 说明 |
-|-------|------|------|
-| `mode` | int | 0=智能温控, 1=固定功率（模块协议值）。B6X 下发前由模块换算为宿主同款 SDK mode=2，B7X 原样使用 1 |
-| `temperature` | int | 目标温度 (°C)，智能温控模式 |
-| `windOC` | int | 风扇固定转速 (RPM)，固定功率模式 |
-| `coldOC` | int | 制冷片强度（B6X: 0-194；B7X: 0-255），固定功率模式。194=SDK/硬件上限，190=温控默认下发上限（`PID_COLD_RANGE` 可调） |
-| `windLevel` | int | 风扇转速上限 (RPM)，智能温控模式 |
-| `modeCustom` | int | 保留（传 0） |
-| `extra` | int | 保留（传 0） |
+| 字段 | 说明 |
+|------|------|
+| `session` | daemon 启动会话号（时间+pid），跨 daemon 重启去重 |
+| `seq` | daemon 进程内单调序号 |
+| `mode` | 0=智能温控, 1=固定功率（模块协议值）。B6X 下发前由模块换算为宿主同款 SDK mode=2，B7X 原样使用 1 |
+| `temperature` | 目标温度 (°C)，智能温控模式 |
+| `windOC` | 风扇固定转速 (RPM)，固定功率模式 |
+| `coldOC` | 制冷片强度（B6X: 0-194；B7X: 0-255），固定功率模式。194=SDK/硬件上限，190=温控默认下发上限（`PID_COLD_RANGE` 可调） |
+| `windLevel` | 风扇转速上限 (RPM)，智能温控模式 |
+| 末两字段 | 保留（固定 0） |
 
 > ⚠️ **`mode` 与回传 `RUN_MODE` 不是同一枚举，不可直接比对**：下发 `mode` 是模块协议值（0=智能温控 / 1=固定功率）；`RUN_MODE` 是设备回传的 SDK 原值（B6X：0=智能 / 1=手动 / 2=超频，宿主「固定功率」对应 2；B7X：0=智能 / 1=手动 / 2=超频 / 3=实验智能，宿主「Fixed power」对应 1 或 2）。B6X 的 mode=2 换算只在模块下发命令时进行，状态文件里的 `RUN_MODE` 仍为设备真实回传。
 
-```bash
-# B6X 智能温控：目标 16°C，风扇上限 4000RPM
-am broadcast -a com.flydigi.SET_TEMPERATURE \
-    --ei mode 0 --ei temperature 16 --ei windLevel 4000
+### 可靠性
 
-# B7X 固定功率：风扇 6000RPM，制冷强度 200
-am broadcast -a com.flydigi.SET_TEMPERATURE_B7 \
-    --ei mode 1 --ei windOC 6000 --ei coldOC 200
+- 模块用目录级 `FileObserver`（CREATE/MOVED_TO/MODIFY/CLOSE_WRITE）监听，另以 1s 轮询兜底；按 `session + seq` 去重，重复命令只回确认、不重复执行。
+- daemon 未收到确认时，用**同一 seq** 重写命令文件（退避 1.5s→30s），促使模块重新读取并确认；模块重启时启动即读残留命令。同 seq 保证模块不会重复执行，命令不因短暂无响应而丢弃。
+- 命令是**绝对目标**（非增量），中间份丢失不会累积误差，最终目标由后续份或重试补齐。
+- 设备切换时丢弃旧设备的待确认目标，新目标由后续控制周期下发。
+
+```bash
+# 命令文件内容示例（智能温控：目标 16°C，风扇上限 4000RPM）
+v1 1764300000123456 7 0 16 4000 0 4000 0 0
 ```
 
 ---
@@ -297,7 +303,7 @@ adb logcat -s WaspWingTempCtrl
 
 | 风险 | 说明 |
 |------|------|
-| `RECEIVER_EXPORTED` | `am broadcast` 从系统进程发广播，模块需 `RECEIVER_EXPORTED` 才能在 Android 14+ 收到 |
+| 命令文件权限 | `tempctrl_cmd` / `tempctrl_cmd.tmp` / `tempctrl_cmd_ack` 由 daemon 以 0666 预建；模块侧以宿主 app 身份读命令、写确认，文件属主/权限被改会导致 IPC 失效 |
 | `convertFromDevice()` | 不要调用该方法——它创建全默认值 WaspWingInfo，触发状态循环导致 UI 闪烁 |
 | catch(Throwable) | `NoSuchMethodError` 继承自 `Error` 而非 `Exception`，所有外层 try 块必须用 `Throwable` 捕获 |
 

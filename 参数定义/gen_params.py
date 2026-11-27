@@ -72,13 +72,11 @@ PRODUCTS = (
     Product("protocol-java", "lsp模块/core/src/main/java/com/example/waspwingtempctrl/Protocol.java",
             "full", "协议常量 Java 类（与 C/JS 同源同值）"),
     Product("tempctrl-region", "lsp模块/daemon/tempctrl.c", "region",
-            "tempctrl.c 内的 WebUI 列/广播区块（生成）"),
+            "tempctrl.c 内的 WebUI 列区块（生成）"),
     Product("webui-js", "lsp模块/app-lite/src/main/assets/webui/app.js", "region",
             "WebUI 曲线列常量区块（生成）"),
     Product("deploy-sh", "lsp模块/core/src/main/assets/deploy/b6x-tempctrl.sh", "region",
             "部署脚本路径常量与清理清单区块（生成）"),
-    Product("mainhook-mirror", "lsp模块/core/src/main/java/com/example/waspwingtempctrl/MainHook.java",
-            "region", "广播 extra 镜像注释（CI R2 文本断言用，实际调用引用 Protocol 常量）"),
 )
 
 DOC_START = "<!-- params-table:start （本节由 参数定义/gen_params.py 生成，勿手改） -->"
@@ -90,16 +88,12 @@ JS_PROTO_START = "    /* protocol-webui:start （本节由 参数定义/gen_para
 JS_PROTO_END = "    /* protocol-webui:end */"
 SH_PROTO_START = "# protocol-const:start （本节由 参数定义/gen_params.py 从 protocol.def.json 生成，勿手改）"
 SH_PROTO_END = "# protocol-const:end"
-MH_PROTO_START = ("    /* protocol-extras-mirror:start （本节由 参数定义/gen_params.py 生成，勿手改；"
-                  "实际调用使用 Protocol 的 EXTRA_* 常量） */")
-MH_PROTO_END = "    /* protocol-extras-mirror:end */"
 
 REGION_MARKERS = {
     "doc-table": (DOC_START, DOC_END),
     "tempctrl-region": (C_PROTO_START, C_PROTO_END),
     "webui-js": (JS_PROTO_START, JS_PROTO_END),
     "deploy-sh": (SH_PROTO_START, SH_PROTO_END),
-    "mainhook-mirror": (MH_PROTO_START, MH_PROTO_END),
 }
 
 PROTO_DEF_REL = "参数定义/protocol.def.json"
@@ -184,21 +178,6 @@ def validate_protocol(protocol):
         seen_stf.add(f.get("const"))
         if not isinstance(f.get("name"), str) or not f.get("name"):
             problems.append("status.fields[%d].name 为空" % i)
-
-    broadcast = protocol.get("broadcast") or {}
-    actions = broadcast.get("actions") or []
-    if len(actions) != 2:
-        problems.append("broadcast.actions 应为 2 条（B6X/B7X），实际 %d" % len(actions))
-    for a in actions:
-        ident(a.get("cConst"), "broadcast.actions.cConst")
-        ident(a.get("javaConst"), "broadcast.actions.javaConst")
-        if not isinstance(a.get("value"), str) or not a.get("value"):
-            problems.append("broadcast action 值为空：%r" % (a,))
-    extras = broadcast.get("extras") or []
-    if not extras:
-        problems.append("broadcast.extras 为空")
-    if len(set(extras)) != len(extras):
-        problems.append("broadcast.extras 有重复：%s" % extras)
 
     paths = protocol.get("paths") or []
     by_id = {}
@@ -735,12 +714,6 @@ def _upper_ident(name):
     return re.sub(r"[^A-Za-z0-9]+", "_", name).upper()
 
 
-def _java_extra_const(name):
-    """camelCase extra → Java 常量名：windOC → EXTRA_WIND_OC。"""
-    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
-    return "EXTRA_" + _upper_ident(s)
-
-
 def _protocol_paths(protocol):
     return {p["id"]: p for p in protocol["paths"]}
 
@@ -758,11 +731,6 @@ def build_protocol_c_header(protocol):
     lines.append("/* status 文件字段名（行格式「字段名=值」，字段名含 '='） */")
     for f in protocol["status"]["fields"]:
         lines.append('#define %-20s %s' % (f["const"], _c_str(f["name"] + "=")))
-    lines.append("")
-
-    lines.append("/* 广播 action（与 Java Protocol.ACTION_* 同值） */")
-    for a in protocol["broadcast"]["actions"]:
-        lines.append('#define %-20s %s' % (a["cConst"], _c_str(a["value"])))
     lines.append("")
 
     lines.append("/* 路径与文件名（R10：core/daemon/脚本三方同源） */")
@@ -840,15 +808,6 @@ def build_protocol_java(protocol):
                      % (f["const"], _c_str(f["name"] + "=")))
     lines.append("")
 
-    lines.append("    // ==================== 广播 action 与 extra ====================")
-    for a in protocol["broadcast"]["actions"]:
-        lines.append("    public static final String %s = %s;"
-                     % (a["javaConst"], _c_str(a["value"])))
-    for e in protocol["broadcast"]["extras"]:
-        lines.append("    public static final String %s = %s;"
-                     % (_java_extra_const(e), _c_str(e)))
-    lines.append("")
-
     lines.append("    // ==================== 路径与文件名 ====================")
     for p in protocol["paths"]:
         const, kind = p["const"], p["kind"]
@@ -890,9 +849,8 @@ def build_protocol_java(protocol):
 def render_tempctrl_protocol_region(definition, protocol):
     """tempctrl.c 内的生成区块。
 
-    这里保留字面量是为了 CI 既有的文本断言（`#define WEBUI_DATA_COLS 数字` /
-    `BROADCAST_EXTRAS[] = { "..." }` 的 sed/grep）继续生效；字面量本身由
-    protocol.def.json 生成，手改会被断言 A 判为漂移。
+    这里保留字面量是为了 CI 既有的文本断言（`#define WEBUI_DATA_COLS 数字` 的
+    sed/grep）继续生效；字面量本身由 protocol.def.json 生成，手改会被断言 A 判为漂移。
     """
     cols = protocol["webui"]["cols"]
     specs = {"int": "%d", "long": "%ld"}
@@ -910,12 +868,6 @@ def render_tempctrl_protocol_region(definition, protocol):
     lines.append("#define WEBUI_DATA_COLS       %d" % len(cols))
     lines.append("#define WEBUI_ROW_FMT         %s" % _c_str(fmt))
     lines.append("")
-    lines.append("/* 广播 extra 名单（action 宏在 protocol_generated.h）；须与 Java Protocol.java 一致 */")
-    lines.append("static const char *const BROADCAST_EXTRAS[] = {")
-    for e in protocol["broadcast"]["extras"]:
-        lines.append("    %s," % _c_str(e))
-    lines.append("};")
-    lines.append("#define BROADCAST_EXTRAS_N  ((int)(sizeof(BROADCAST_EXTRAS) / sizeof(BROADCAST_EXTRAS[0])))")
     lines.append(C_PROTO_END)
     return "\n".join(lines) + "\n"
 
@@ -960,26 +912,12 @@ def render_deploy_sh_region(protocol):
     return "\n".join(lines) + "\n"
 
 
-def render_mainhook_mirror(protocol):
-    """MainHook 的广播 extra 文本镜像。
-
-    CI 的 R2 步骤按 `getIntExtra("...")` 文本 grep 两端 extra 名；实际调用已改为
-    Protocol.EXTRA_*，故由生成器写一段只含注释的镜像供该断言读取。
-    check_params 会核对镜像与 protocol.def.json 的 extra 顺序一致。
-    """
-    lines = [MH_PROTO_START]
-    for e in protocol["broadcast"]["extras"]:
-        lines.append('    // getIntExtra("%s", 0)' % e)
-    lines.append(MH_PROTO_END)
-    return "\n".join(lines) + "\n"
-
-
 # --------------------------------------------------------------------------
 # 产物写入
 # --------------------------------------------------------------------------
 
 PROTOCOL_PRODUCTS = ("protocol-c-header", "protocol-java", "tempctrl-region",
-                     "webui-js", "deploy-sh", "mainhook-mirror")
+                     "webui-js", "deploy-sh")
 
 
 def render_product(pid, definition, protocol=None):
@@ -1003,7 +941,6 @@ def render_product(pid, definition, protocol=None):
             return render_webui_js_region(protocol)
         if pid == "deploy-sh":
             return render_deploy_sh_region(protocol)
-        return render_mainhook_mirror(protocol)
     raise KeyError(pid)
 
 

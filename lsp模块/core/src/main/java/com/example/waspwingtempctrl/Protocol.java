@@ -45,17 +45,6 @@ public final class Protocol {
     public static final String STF_LINK_AGE_MS = "LINK_AGE_MS=";
     public static final String STF_HEAL_LEVEL = "HEAL_LEVEL=";
 
-    // ==================== 广播 action 与 extra ====================
-    public static final String ACTION_TEMP_B6 = "com.flydigi.SET_TEMPERATURE";
-    public static final String ACTION_TEMP_B7 = "com.flydigi.SET_TEMPERATURE_B7";
-    public static final String EXTRA_MODE = "mode";
-    public static final String EXTRA_TEMPERATURE = "temperature";
-    public static final String EXTRA_WIND_OC = "windOC";
-    public static final String EXTRA_COLD_OC = "coldOC";
-    public static final String EXTRA_WIND_LEVEL = "windLevel";
-    public static final String EXTRA_MODE_CUSTOM = "modeCustom";
-    public static final String EXTRA_EXTRA = "extra";
-
     // ==================== 路径与文件名 ====================
     public static final String PATH_STATUS_B6 = "/data/local/tmp/tempctrl_b6x.status";
     public static final String PATH_STATUS_B7 = "/data/local/tmp/tempctrl_b7x.status";

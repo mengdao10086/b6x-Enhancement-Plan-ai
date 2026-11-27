@@ -49,7 +49,7 @@ sys.dont_write_bytecode = True   # 不在 参数定义/ 里留 __pycache__（.gi
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_params  # noqa: E402  同目录模块，标准库路径规则即可导入
 
-EXPECTED_KEY_COUNT = 63
+EXPECTED_KEY_COUNT = 62
 VALID_TYPES = ("switch", "int", "multi", "path", "enum", "table")
 
 
@@ -651,11 +651,6 @@ def _c_enum(text, prefix):
             for m in re.finditer(r"%s(\w+)\s*=\s*(\d+)" % re.escape(prefix), text)}
 
 
-def _quoted_block(text, start_pat, stop_pat="};"):
-    body = gen_params._block(text, start_pat, stop_pat)
-    return re.findall(r'"([^"\\]*)"', body)
-
-
 def _java_int_consts(text, prefix):
     return {m.group(1): int(m.group(2))
             for m in re.finditer(r"public static final int %s(\w+) = (\d+);"
@@ -707,9 +702,6 @@ def fail_check_g(definition):
     for f in protocol["status"]["fields"]:
         expect(_c_value(h_defs.get(f["const"], ""), h_defs), f["name"] + "=",
                "G1 C 头 %s" % f["const"])
-    for a in protocol["broadcast"]["actions"]:
-        expect(_c_value(h_defs.get(a["cConst"], ""), h_defs), a["value"],
-               "G1 C 头 %s" % a["cConst"])
     for p in protocol["paths"]:
         if p["kind"] == "absolute":
             expect(_c_value(h_defs.get("PROTO_PATH_" + p["const"], ""), h_defs), p["value"],
@@ -756,8 +748,6 @@ def fail_check_g(definition):
     m = re.search(r"#define\s+WEBUI_DATA_MAX_LINES\s+(\d+)", c_region)
     expect(int(m.group(1)) if m else None, definition["chart"]["rollingMaxLines"],
            "G2 WEBUI_DATA_MAX_LINES")
-    expect(_quoted_block(c_region, r"BROADCAST_EXTRAS\[\]\s*=\s*\{"),
-           protocol["broadcast"]["extras"], "G2 BROADCAST_EXTRAS")
     if '#include "protocol_generated.h"' not in c_region:
         problems.append("G2 tempctrl.c 生成区块未包含 protocol_generated.h")
     for token in ("PROTO_CLEANUP_DAEMON(CLEANUP_ENTRY)", "STF_BLE", "PROTO_PATH_STATUS_B6"):
@@ -781,11 +771,6 @@ def fail_check_g(definition):
     j_str = _java_str_consts(j_text)
     for f in protocol["status"]["fields"]:
         expect(j_str.get(f["const"]), f["name"] + "=", "G3 Java %s" % f["const"])
-    for a in protocol["broadcast"]["actions"]:
-        expect(j_str.get(a["javaConst"]), a["value"], "G3 Java %s" % a["javaConst"])
-    for e in protocol["broadcast"]["extras"]:
-        expect(j_str.get(gen_params._java_extra_const(e)), e,
-               "G3 Java %s" % gen_params._java_extra_const(e))
     for p in protocol["paths"]:
         if p["kind"] == "absolute":
             expect(j_str.get("PATH_" + p["const"]), p["value"], "G3 Java PATH_%s" % p["const"])
@@ -847,11 +832,9 @@ def fail_check_g(definition):
     # ---- G6 MainHook 镜像与消费点 ----
     mh_path = os.path.join(gen_params.REPO, "lsp模块", "core", "src", "main", "java",
                            "com", "example", "waspwingtempctrl", "MainHook.java")
-    mh_text, mh_region = _region_text(mh_path, "mainhook-mirror")
-    mirror = re.findall(r'getIntExtra\("([^"]+)"', mh_region)
-    expect(mirror, protocol["broadcast"]["extras"], "G6 MainHook extra 镜像")
-    for token in ("Protocol.STF_", "Protocol.ACTION_TEMP_", "Protocol.EXTRA_",
-                  "Protocol.PATH_", "Protocol.BT_REQ_FIELD"):
+    mh_text = _read_text(mh_path)
+    for token in ("Protocol.STF_", "Protocol.PATH_", "Protocol.CMD_VERSION",
+                  "Protocol.BT_REQ_FIELD"):
         if token not in mh_text:
             problems.append("G6 MainHook 未引用 %s" % token)
 
@@ -929,10 +912,9 @@ def fail_check_g(definition):
     if problems:
         raise Failure("G 协议契约对账失败 %d 条：\n  - %s"
                       % (len(problems), "\n  - ".join(problems)))
-    return ("G 协议单一源：%d 列 / %d status 字段 / %d extra / %d 路径，"
+    return ("G 协议单一源：%d 列 / %d status 字段 / %d 路径，"
             "C·Java·JS·脚本四方与 protocol.def.json 一致（含 R20 配置名、R21 WebBridge、R22 HOST_PKG）"
-            % (col_count, len(protocol["status"]["fields"]),
-               len(protocol["broadcast"]["extras"]), len(protocol["paths"])))
+            % (col_count, len(protocol["status"]["fields"]), len(protocol["paths"])))
 
 
 # --------------------------------------------------------------------------
