@@ -2407,6 +2407,30 @@
       "requires": [],
       "daemonConsumes": true,
       "fields": null
+    },
+    {
+      "key": "IPC_ENABLED",
+      "group": "control",
+      "role": "setting",
+      "type": "switch",
+      "label": "命令文件 IPC",
+      "desc": "启用命令文件 IPC：守护进程把控制命令写入宿主私有目录的命令文件，由模块直接读取执行，避免每次下发都启动一个 am 进程；文件不可写或模块未确认时自动回退 am 广播。默认开启；关闭后完全走 am 广播。",
+      "cTable": "pre",
+      "docOrder": 60,
+      "docDesc": "命令文件 IPC（0/1，默认 1）：守护进程优先把控制命令写入命令文件（临时文件原子 rename），模块监听文件后读取并执行，省去每次下发启动 am 进程；模块未在超时内确认或文件不可写时回退 am 广播。关闭后完全走原 am 广播路径。",
+      "confNote": [
+        "命令文件 IPC（0/1，默认 1）：优先写命令文件由模块直接读取，省去每次下发启动 am 进程",
+        "  文件不可写或模块未在超时内确认时自动回退 am 广播；=0 完全走 am"
+      ],
+      "unit": "",
+      "unitNote": "布尔开关，取值 0/1，无单位",
+      "default": 1,
+      "factory": 1,
+      "min": 0,
+      "max": 1,
+      "requires": [],
+      "daemonConsumes": true,
+      "fields": null
     }
   ],
   "conf": {
@@ -2547,6 +2571,7 @@
       "UI_TEMP_STOP": ["temp_stop_enabled"],
       "UI_BACK_HIDE": ["back_hide_enabled"],
       "WD_KEEPALIVE": ["wd_keepalive_enabled"],
+      "IPC_ENABLED": ["ipc_enabled"],
       "BT_AUTO_ENABLE_SEC": ["bt_auto_enable_sec"]
     }
   }

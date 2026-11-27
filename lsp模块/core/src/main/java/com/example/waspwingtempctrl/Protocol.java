@@ -85,6 +85,10 @@ public final class Protocol {
     public static final String NAME_DEPLOY_STAMP = "tempctrl_deploy_stamp";
     public static final String NAME_WD_SPAWN = "tempctrl_wd_spawn";
     public static final String NAME_CONFIG = "profile.conf";
+    public static final String PATH_CMD = "/data/local/tmp/tempctrl_cmd";
+    public static final String PATH_CMD_TMP = "/data/local/tmp/tempctrl_cmd.tmp";
+    public static final String PATH_CMD_ACK = "/data/local/tmp/tempctrl_cmd_ack";
+    public static final String CMD_VERSION = "v1";
     public static final String HOST_PKG = "com.example.waspwingtempctrl";
     public static final String SCRIPT_NAME = "b6x-tempctrl.sh";
     public static final String COLDMAX_FIELD = "COLD_MAX=";
@@ -109,6 +113,9 @@ public final class Protocol {
         "/cache/tempctrl.log",
         "/data/local/tmp/tempctrl_bt_req",
         "/data/local/tmp/tempctrl_temp_stop",
+        "/data/local/tmp/tempctrl_cmd",
+        "/data/local/tmp/tempctrl_cmd.tmp",
+        "/data/local/tmp/tempctrl_cmd_ack",
     };
 
     /** 卸载清理清单（app_private 执行面）。 */

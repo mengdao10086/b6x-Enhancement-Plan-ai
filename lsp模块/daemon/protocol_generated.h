@@ -64,6 +64,10 @@
 #define PROTO_PATH_WD_SPAWN         PRIVATE_DIR "/tempctrl_wd_spawn"
 #define PROTO_NAME_CONFIG           "profile.conf"
 #define PROTO_PATH_CONFIG           PRIVATE_DIR "/profile.conf"
+#define PROTO_PATH_CMD              "/data/local/tmp/tempctrl_cmd"
+#define PROTO_PATH_CMD_TMP          "/data/local/tmp/tempctrl_cmd.tmp"
+#define PROTO_PATH_CMD_ACK          "/data/local/tmp/tempctrl_cmd_ack"
+#define PROTO_CMD_VERSION           "v1"
 
 /* 宿主包名与脚本名（R22：与 params.def.json appPackage 一致，CI 断言） */
 #define PROTO_HOST_PKG       "com.example.waspwingtempctrl"
@@ -108,6 +112,9 @@ enum WebuiDataCol {
     X(PROTO_PATH_LAST_DEV) \
     X(PROTO_PATH_BIN_NEW) \
     X(PROTO_PATH_BIN_NEW_APP) \
-    X(PROTO_PATH_BIN_PREV)
+    X(PROTO_PATH_BIN_PREV) \
+    X(PROTO_PATH_CMD) \
+    X(PROTO_PATH_CMD_TMP) \
+    X(PROTO_PATH_CMD_ACK)
 
 #endif  /* PROTOCOL_GENERATED_H */

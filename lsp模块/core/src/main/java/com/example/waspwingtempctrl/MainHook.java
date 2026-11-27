@@ -12,6 +12,7 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.FileObserver;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -472,6 +473,71 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final int BCAST_COLD_MAX_B6X = 194;   // COLD_MAX
     private static final int BCAST_COLD_MAX_B7X = 255;   // B7X_COLD_MAX
 
+    /**
+     * 执行一条控制命令（广播与命令文件 IPC 共用）。钳制/背压/日志与广播路径完全一致。
+     * @param source 日志来源（"广播" / "命令文件"）
+     */
+    private static void applyCommand(int mode, int temperature, int windOC, int coldOC,
+                                     int windLevel, int modeCustom, int extra,
+                                     Context context, String source) {
+        try {
+            // 参数钳制：接收器/命令文件都可能被伪造或越界；越界值不得直达 SDK。
+            if (mode != 0 && mode != 1) {
+                if (!bcastRejectLogged) {
+                    bcastRejectLogged = true;
+                    XposedBridge.log(TAG + " 忽略非法" + source + " mode=" + mode);
+                }
+                return;
+            }
+            int fanMax = (appKind == 7) ? BCAST_FAN_MAX_B7X : BCAST_FAN_MAX_B6X;
+            int coldMax = (appKind == 7) ? BCAST_COLD_MAX_B7X : BCAST_COLD_MAX_B6X;
+            temperature = clampInt(temperature, 0, BCAST_TEMP_MAX);
+            windOC = clampInt(windOC, 0, fanMax);
+            coldOC = clampInt(coldOC, 0, coldMax);
+            windLevel = clampInt(windLevel, 0, fanMax);
+            modeCustom = 0;   // 保留字段：模块协议约定传 0
+            extra = 0;
+
+            // 诊断：每次连接最多 1 对——"收到命令参数" + "1s 后散热器实际回传"
+            logDiagOnBroadcast(mode, temperature, windOC, coldOC, windLevel);
+
+            // 最近一条目标（分级 1 软重写用）
+            lastCmdMode = mode;
+            lastCmdTemp = temperature;
+            lastCmdWindOC = windOC;
+            lastCmdColdOC = coldOC;
+            lastCmdWindLevel = windLevel;
+            hasLastCmd = true;
+
+            // 背压（模块侧单槽）：断连/判死时只保留最新目标，不入队；恢复后补发一条。
+            if (!bleConnected || linkDead) {
+                pendingTargetMode = mode;
+                pendingTargetTemp = temperature;
+                pendingTargetWindOC = windOC;
+                pendingTargetColdOC = coldOC;
+                pendingTargetWindLevel = windLevel;
+                hasPendingTarget = true;
+                dropByGatt++;   // 背压丢弃计数（status DROP_TOTAL）
+                logBackpressure();
+                return;
+            }
+            try {
+                Object inst = resolveWaspWingManager(context);
+                if (inst != null) {
+                    // B7X WaspWingManager(t9.j) 的 setRunMode 更名为 W
+                    invokeSetRunMode(inst, mode, temperature, windOC, coldOC,
+                            windLevel, modeCustom, extra);
+                } else {
+                    XposedBridge.log(TAG + " setRunMode 失败: WaspWingManager 实例未就绪");
+                }
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + " setRunMode 异常: " + t.getMessage());
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " " + source + "处理崩溃: " + t);
+        }
+    }
+
     private static void registerTemperatureReceiver(Context ctx) {
         try {
             String action = (appKind == 7) ? ACTION_TEMP_B7 : ACTION_TEMP_B6;
@@ -487,63 +553,10 @@ public class MainHook implements IXposedHookLoadPackage {
                         int windLevel   = intent.getIntExtra(Protocol.EXTRA_WIND_LEVEL, 0);
                         int modeCustom  = intent.getIntExtra(Protocol.EXTRA_MODE_CUSTOM, 0);
                         int extra       = intent.getIntExtra(Protocol.EXTRA_EXTRA, 0);
-
                         // 来源留痕（API 34+ 尽力）：未知 UID 放行并记日志，不拦截正常指令。
                         noteBroadcastSender(this);
-                        // 参数钳制：接收器导出，任意应用可伪造；越界值不得直达 SDK。
-                        if (mode != 0 && mode != 1) {
-                            if (!bcastRejectLogged) {
-                                bcastRejectLogged = true;
-                                XposedBridge.log(TAG + " 忽略非法广播 mode=" + mode);
-                            }
-                            return;
-                        }
-                        int fanMax = (appKind == 7) ? BCAST_FAN_MAX_B7X : BCAST_FAN_MAX_B6X;
-                        int coldMax = (appKind == 7) ? BCAST_COLD_MAX_B7X : BCAST_COLD_MAX_B6X;
-                        temperature = clampInt(temperature, 0, BCAST_TEMP_MAX);
-                        windOC = clampInt(windOC, 0, fanMax);
-                        coldOC = clampInt(coldOC, 0, coldMax);
-                        windLevel = clampInt(windLevel, 0, fanMax);
-                        modeCustom = 0;   // 保留字段：模块协议约定传 0
-                        extra = 0;
-
-                        // 诊断：每次连接最多 1 对——"收到广播参数" + "1s 后散热器实际回传"
-                        logDiagOnBroadcast(mode, temperature, windOC, coldOC, windLevel);
-
-                        // 调用 setRunMode——优先用构造函数捕获的实例，其次试单例。
-
-                        // 最近一条目标（分级 1 软重写用）
-                        lastCmdMode = mode;
-                        lastCmdTemp = temperature;
-                        lastCmdWindOC = windOC;
-                        lastCmdColdOC = coldOC;
-                        lastCmdWindLevel = windLevel;
-                        hasLastCmd = true;
-
-                        // 背压（模块侧单槽）：断连/判死时只保留最新目标，不入队；恢复后补发一条。
-                        if (!bleConnected || linkDead) {
-                            pendingTargetMode = mode;
-                            pendingTargetTemp = temperature;
-                            pendingTargetWindOC = windOC;
-                            pendingTargetColdOC = coldOC;
-                            pendingTargetWindLevel = windLevel;
-                            hasPendingTarget = true;
-                            dropByGatt++;   // 背压丢弃计数（status DROP_TOTAL）
-                            logBackpressure();
-                            return;
-                        }
-                        try {
-                            Object inst = resolveWaspWingManager(context);
-                            if (inst != null) {
-                                // B7X WaspWingManager(t9.j) 的 setRunMode 更名为 W
-                                invokeSetRunMode(inst, mode, temperature, windOC, coldOC,
-                                        windLevel, modeCustom, extra);
-                            } else {
-                                XposedBridge.log(TAG + " setRunMode 失败: WaspWingManager 实例未就绪");
-                            }
-                        } catch (Throwable t) {
-                            XposedBridge.log(TAG + " setRunMode 异常: " + t.getMessage());
-                        }
+                        applyCommand(mode, temperature, windOC, coldOC, windLevel,
+                                modeCustom, extra, context, "广播");
                     } catch (Throwable t) {
                         XposedBridge.log(TAG + " 广播处理崩溃: " + t);
                     }
@@ -553,6 +566,103 @@ public class MainHook implements IXposedHookLoadPackage {
                 XposedBridge.log(TAG + " 已注册 SET_TEMPERATURE 广播接收器 (RECEIVER_EXPORTED)");
         } catch (Throwable t) {
             XposedBridge.log(TAG + " 注册广播接收器失败: " + t.getMessage());
+        }
+    }
+
+    // ========== 命令文件 IPC（daemon → 模块，am 仍为兜底）==========
+    // 文件在 /data/local/tmp（与 status/bt_req 同目录，daemon 预建 0666）：
+    //   PATH_CMD      一行 "v1 <session> <seq> <mode> <temperature> <windOC> <coldOC> <windLevel> 0 0"
+    //   PATH_CMD_ACK  一行 "v1 <session> <seq>"（模块执行后回写）
+    // 目录级 FileObserver 捕获 rename 的 MOVED_TO；另以 300ms 轮询兜底（部分 ROM 拒绝目录监听）。
+    private static final Object IPC_LOCK = new Object();
+    private static FileObserver sIpcObserver = null;
+    private static long sIpcLastSession = 0;
+    private static int sIpcLastSeq = 0;
+    private static long sIpcLastMtime = 0;
+
+    /** 注册命令文件监听；目录级监听可捕获 rename 产生的 MOVED_TO。 */
+    private static void registerIpcCommandObserver() {
+        handleIpcCommand("启动残留");
+        try {
+            final File cmdFile = new File(Protocol.PATH_CMD);
+            File dir = cmdFile.getParentFile();
+            if (dir == null || sIpcObserver != null) return;
+            sIpcObserver = new FileObserver(dir.getAbsolutePath(),
+                    FileObserver.CREATE | FileObserver.MOVED_TO
+                            | FileObserver.MODIFY | FileObserver.CLOSE_WRITE) {
+                @Override
+                public void onEvent(int event, String path) {
+                    if (path == null || !cmdFile.getName().equals(path)) return;
+                    handleIpcCommand("命令文件");
+                }
+            };
+            sIpcObserver.startWatching();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " 注册命令文件监听失败（已用 300ms 轮询兜底）: " + t.getMessage());
+        }
+    }
+
+    /** 读命令文件并执行；按 session+seq 去重。返回 true=有效命令（无论是否重复）。 */
+    private static boolean handleIpcCommand(String source) {
+        String line = null;
+        try {
+            BufferedReader br = new BufferedReader(new FileReader(Protocol.PATH_CMD));
+            try { line = br.readLine(); } finally { br.close(); }
+        } catch (Throwable t) {
+            return false;
+        }
+        if (line == null) return false;
+        String[] tok = line.trim().split("\\s+");
+        if (tok.length < 8 || !Protocol.CMD_VERSION.equals(tok[0])) return false;
+        long session;
+        int seq, mode, temperature, windOC, coldOC, windLevel;
+        try {
+            session = Long.parseLong(tok[1]);
+            seq = Integer.parseInt(tok[2]);
+            mode = Integer.parseInt(tok[3]);
+            temperature = Integer.parseInt(tok[4]);
+            windOC = Integer.parseInt(tok[5]);
+            coldOC = Integer.parseInt(tok[6]);
+            windLevel = Integer.parseInt(tok[7]);
+        } catch (Throwable t) {
+            return false;   // 未知/残缺字段：不执行、不回确认 → daemon 超时回退 am
+        }
+        synchronized (IPC_LOCK) {
+            if (session == sIpcLastSession && seq <= sIpcLastSeq) {
+                writeIpcAck(session, seq);   // 重复也回确认，避免 daemon 误判超时
+                return true;
+            }
+            sIpcLastSession = session;
+            sIpcLastSeq = seq;
+        }
+        Context ctx = appContext;
+        if (ctx == null) return false;
+        applyCommand(mode, temperature, windOC, coldOC, windLevel, 0, 0, ctx, source);
+        writeIpcAck(session, seq);
+        return true;
+    }
+
+    /** 回写确认（v1 session seq）。失败不重试：daemon 超时后会回退 am。 */
+    private static void writeIpcAck(long session, int seq) {
+        try {
+            FileOutputStream fos = new FileOutputStream(Protocol.PATH_CMD_ACK);
+            fos.write((Protocol.CMD_VERSION + " " + session + " " + seq + "\n").getBytes());
+            fos.close();
+        } catch (Throwable t) {
+            // 忽略：daemon 的 ack 超时会触发 am 回退
+        }
+    }
+
+    /** 1s 兜底轮询（挂在既有状态写线程上）：只在 cmd 文件 mtime 变化时读取（seq 去重防重复执行）。 */
+    private static void pollIpcCommand() {
+        try {
+            long mt = new File(Protocol.PATH_CMD).lastModified();
+            if (mt != 0 && mt != sIpcLastMtime) {
+                sIpcLastMtime = mt;
+                handleIpcCommand("命令文件轮询");
+            }
+        } catch (Throwable ignored) {
+            // stat 失败：下次再试
         }
     }
 
@@ -775,6 +885,7 @@ public class MainHook implements IXposedHookLoadPackage {
             while (true) {
                 try {
                     writeStatusFile();   // 每 1 秒写一次 status（供 daemon 3s 判死 + 曲线页）
+                    pollIpcCommand();    // 命令文件 IPC 兜底（FileObserver 失效时仍不丢命令）
 
                     // ① 连接存活判据 + 30/60/90 分级（25s 判死 / 30s 软重写 / 60s 重建 / 90s 强断）
                     updateLinkHealth();
@@ -2852,6 +2963,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         Context ctx = (Context) param.thisObject;
                         appContext = ctx;      // 存下宿主 Context，供权限探测等使用
                         registerTemperatureReceiver(ctx);
+                        registerIpcCommandObserver();   // 命令文件 IPC（am 仍为兜底）
                         restoreLastDevice();   // 冷启动恢复上次设备引用，后台重连自动接管
                         startPeriodicStatusWrite();
                     }

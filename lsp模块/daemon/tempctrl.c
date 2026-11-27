@@ -221,6 +221,8 @@ struct TempCfg {
     // 声明点必须在 load_config 之前（那里第一遍读它）；实现与其余状态在文件末尾的「看门狗反向保活」小节。
     // 默认开：默认值来源、审计口径与"旧值优先"见 逻辑说明.md「看门狗反向保活」；判活口径与拉起方式同见该节。
     int wd_keepalive_enabled;    // WD_KEEPALIVE：1=守护进程反过来看护 service.d 看门狗（默认 1=开）
+    // IPC_ENABLED：1=优先命令文件 IPC（模块直接读取），0=完全走 am 广播（默认 1）
+    int ipc_enabled;
     // BT_AUTO_ENABLE_SEC：两次自动开蓝牙最小间隔（秒，默认 300，0=关闭）
     int bt_auto_enable_sec;
 };
@@ -298,6 +300,7 @@ static struct TempCfg g_cfg = {
     .temp_stop_enabled = 0,
     .back_hide_enabled = 1,
     .wd_keepalive_enabled = 1,
+    .ipc_enabled = 1,
     .bt_auto_enable_sec = 300,
 };
 
@@ -1380,6 +1383,9 @@ static int config_apply_prepass_key(struct PrepassCfg *out, const char *key, con
         // 反向保活开关：与 UI_BACK_HIDE 同理必须在第一遍读掉（它是基础设施，不受 PERF/DEBUG/SYSFS 层开关管辖，
         // 三层全关时本函数会提前 return，那时也必须已生效）。
         if (out) g_cfg.wd_keepalive_enabled = (atoi(val_str) != 0);
+    } else if (strcmp(key, "IPC_ENABLED") == 0) {
+        // 命令文件 IPC 开关：与 WD_KEEPALIVE 同理必须在第一遍读掉（基础设施开关，不受层开关管辖）。
+        if (out) g_cfg.ipc_enabled = (atoi(val_str) != 0);
     } else if (strcmp(key, "BT_AUTO_ENABLE_SEC") == 0) {
         // 断连自动开蓝牙间隔（秒，0=关闭）：同 UI_BACK_HIDE，必须第一遍读掉以便转写进 uiprefs。
         if (out) g_cfg.bt_auto_enable_sec = clamp(atoi(val_str), 0, 3600);
@@ -2430,6 +2436,19 @@ static void create_status_files(void) {
     } else {
         write_log("临时停止状态文件 创建失败 %s", TEMP_STOP_FLAG_PATH);
     }
+    // 命令文件 IPC：cmd/cmd.tmp/cmd_ack 预建 0666（与 status/bt_req 同口径），钩子读 cmd、写 ack
+    const char *ipc_paths[] = {PROTO_PATH_CMD, PROTO_PATH_CMD_TMP, PROTO_PATH_CMD_ACK};
+    int ipc_ok = 0;
+    for (int i = 0; i < 3; i++) {
+        FILE *f = fopen(ipc_paths[i], "a");
+        if (f) {
+            fclose(f);
+            chmod(ipc_paths[i], 0666);
+            ipc_ok++;
+        }
+    }
+    if (ipc_ok == 3) write_log("命令文件 IPC 就绪");
+    else             write_log("命令文件 IPC 文件创建失败 %d/3", 3 - ipc_ok);
 }
 
 // ======================== 双文件状态读取 ========================
@@ -3312,6 +3331,100 @@ static void send_am_broadcast(int mode, int target, int windOC, int coldOC, int 
     am_pending_n++;
     debug_log(g_cfg.debug_exec, "am broadcast 已派发 mode=%d target=%d windOC=%d coldOC=%d windLevel=%d",
               mode, target, windOC, coldOC, windLevel);
+}
+
+// ======================== 命令文件 IPC（模块直读；am 保留为兜底） ========================
+// 协议：命令文件一行 `v1 <session> <seq> <mode> <temperature> <windOC> <coldOC> <windLevel> 0 0\n`；
+// 确认文件一行 `v1 <session> <seq>\n`（钩子读完并执行后回写）。
+// cmd/cmd.tmp/cmd_ack 由 daemon 在 /data/local/tmp 预建 0666（与 status/bt_req 同口径）；daemon 写
+// tmp 后 rename 到 cmd，钩子读 cmd、写 ack。rename 使读者只看到完整内容。
+// 回退：tmp 打不开/未确认超时 → 本条走 am；连续失败达阈值后停用一段时间，期间全走 am，到期自动重试。
+// 命令是绝对目标（非增量），丢中间份不会累积错误，最终目标仍会由后续份或 am 补上。
+#define IPC_ACK_TIMEOUT_MS   1500   // 钩子 FileObserver 通常 <50ms；最坏 1s 兜底轮询 + 处理，1500ms 留余量且 < 下发间隔 1667ms
+#define IPC_FAIL_STREAK_MAX  3      // 连续 3 次（≈一个 5s 控制周期）失败才停用，避免抖动
+#define IPC_RETRY_MS         300000 // 停用 5 分钟后重试（与看门狗拉起冷却同量级）
+
+static long long ipc_session = 0;          // 本次 daemon 启动的会话号（时间+pid），模块据此跨重启去重
+static unsigned int ipc_seq = 0;           // 本进程内单调序号
+static unsigned int ipc_pending_seq = 0;   // 已写未确认的序号（0=无）
+static long long ipc_pending_at_ms = 0;
+static int ipc_fail_streak = 0;
+static long long ipc_disabled_until_ms = 0;
+static int ipc_fallback_logged = 0;
+
+/** 读确认文件；模块确认了当前或更新的序号则清除待确认并复位失败计数。 */
+static void ipc_poll_ack(void) {
+    if (ipc_pending_seq == 0) return;
+    FILE *f = fopen(PROTO_PATH_CMD_ACK, "r");
+    if (!f) return;
+    char line[96], ver[8];
+    long long sess = 0;
+    unsigned int seq = 0;
+    if (fgets(line, sizeof(line), f)
+            && sscanf(line, "%7s %lld %u", ver, &sess, &seq) == 3
+            && strcmp(ver, PROTO_CMD_VERSION) == 0
+            && sess == ipc_session && seq >= ipc_pending_seq) {
+        ipc_pending_seq = 0;
+        ipc_fail_streak = 0;
+        ipc_fallback_logged = 0;
+    }
+    fclose(f);
+}
+
+/** 原子写命令文件；成功返回 0 并登记待确认序号。 */
+static int ipc_write_command(int mode, int target, int windOC, int coldOC, int windLevel) {
+    int fd = open(PROTO_PATH_CMD_TMP, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);   // /data/local/tmp，daemon 自建
+    if (fd < 0) return -1;
+    unsigned int seq = ++ipc_seq;
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf), "%s %lld %u %d %d %d %d %d 0 0\n",
+                     PROTO_CMD_VERSION, ipc_session, seq, mode, target, windOC, coldOC, windLevel);
+    ssize_t w = (n > 0 && n < (int)sizeof(buf)) ? write(fd, buf, (size_t)n) : -1;
+    close(fd);
+    if (w != n) return -1;
+    if (rename(PROTO_PATH_CMD_TMP, PROTO_PATH_CMD) != 0) return -1;
+    ipc_pending_seq = seq;
+    ipc_pending_at_ms = mono_ms();
+    return 0;
+}
+
+/** 记录一次 IPC 失败；达阈值则停用一段时间并打一条日志。 */
+static void ipc_note_failure(long long now) {
+    if (++ipc_fail_streak >= IPC_FAIL_STREAK_MAX) {
+        ipc_disabled_until_ms = now + IPC_RETRY_MS;
+        ipc_fail_streak = 0;
+        if (!ipc_fallback_logged) {
+            ipc_fallback_logged = 1;
+            write_log("命令文件 IPC 连续失败，回退 am 广播 %d 秒", IPC_RETRY_MS / 1000);
+        }
+    }
+}
+
+/**
+ * 下发一条控制命令：优先 IPC；不可用（关闭/停用/超时/写失败）时回退 am。
+ * send_am_broadcast 原路径保留不动，本函数只在其前加选择层。
+ */
+static void dispatch_command(int mode, int target, int windOC, int coldOC, int windLevel) {
+    if (!g_cfg.ipc_enabled) {
+        send_am_broadcast(mode, target, windOC, coldOC, windLevel);
+        return;
+    }
+    ipc_poll_ack();
+    long long now = mono_ms();
+    if (now < ipc_disabled_until_ms) {
+        send_am_broadcast(mode, target, windOC, coldOC, windLevel);
+        return;
+    }
+    // 上一条超时未确认：本条直接回退，避免继续往死通道里写
+    if (ipc_pending_seq != 0 && now - ipc_pending_at_ms > IPC_ACK_TIMEOUT_MS) {
+        ipc_pending_seq = 0;
+        ipc_note_failure(now);
+        send_am_broadcast(mode, target, windOC, coldOC, windLevel);
+        return;
+    }
+    if (ipc_write_command(mode, target, windOC, coldOC, windLevel) == 0) return;
+    ipc_note_failure(now);
+    send_am_broadcast(mode, target, windOC, coldOC, windLevel);
 }
 
 // ======================== 速率限制与下发去重判定 ========================
@@ -5337,7 +5450,7 @@ static int apply_gear_direct(int mode, int target,
         ramp_slots_left  = slots;
         ramp_slots_total = slots;
     } else {
-        send_am_broadcast(mode, target, send_rpm, cold, wl);
+        dispatch_command(mode, target, send_rpm, cold, wl);
         sent_rpm        = send_rpm;
         sent_cold       = cold;
         ramp_slots_left = 0;
@@ -5395,7 +5508,7 @@ static void ramp_tick(void) {
         out_rpm = ((sent_rpm + u / 2) / u) * u;
     }
 
-    send_am_broadcast(ramp_mode, ramp_target_temp, out_rpm, sent_cold, ramp_wl);
+    dispatch_command(ramp_mode, ramp_target_temp, out_rpm, sent_cold, ramp_wl);
     debug_log(g_cfg.debug_exec, "平滑下发 第%d/%d份 冷%d RPM%d（剩余 冷%d RPM%d）",
               ramp_slots_total - ramp_slots_left, ramp_slots_total,
               sent_cold, out_rpm, ramp_remain_cold, ramp_remain_rpm);
@@ -5886,9 +5999,8 @@ static int main_loop(void) {
 
 // ======================== WebUI 曲线数据 ========================
 // 每 1s 追加 1 行（行格式见 WEBUI_ROW_FMT / WEBUI_DATA_COLS，语义见 app/逻辑说明.md §7.1）；
-// 每 WEBUI_COMPACT_EVERY 行压缩一次（删最旧行）。app 尾读 256KB、只解析最近 720 行，
-// 故文件膨胀到 720+600=1320 行（每行 ≤128B，≤169KB）仍不影响显示；压缩写量降为 1/10。
-#define WEBUI_COMPACT_EVERY 600  // 每追加 600 行（≈10min）压缩一次；断联无新行时不触发
+// 每 WEBUI_COMPACT_EVERY 行压缩一次（删最旧行，文件 720~780 行）。
+#define WEBUI_COMPACT_EVERY 60   // 每追加 60 行（≈60s）压缩一次，文件最多膨胀到 720+60=780 行
 static FILE *webui_fp = NULL;              // WebUI 曲线文件的常驻追加句柄（"a"=O_APPEND）
 
 // 一块采样在本拍的快照：采集在循环开头（控制块要用新鲜缓存），写行在控制块之后
@@ -6555,6 +6667,11 @@ static int parse_args(int argc, char **argv) {
  * 阶段 ③④：双状态文件初始化、启动日志、CPU 亲和首次应用。
  */
 static void init_runtime(void) {
+    // 命令文件 IPC 会话号：实时时钟微秒 + pid 低位，模块据此区分 daemon 重启（跨重启不接受旧序号）。
+    struct timespec ipc_ts;
+    clock_gettime(CLOCK_REALTIME, &ipc_ts);
+    ipc_session = (long long)ipc_ts.tv_sec * 1000000LL + ipc_ts.tv_nsec / 1000
+                + (long long)(getpid() % 1000);
     // --- 双状态文件初始化 ---
     // 状态文件路径已由全局初始化设好（status_file_path_b6/_b7 硬编码）
     create_status_files();

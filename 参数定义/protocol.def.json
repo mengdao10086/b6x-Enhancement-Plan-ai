@@ -89,13 +89,17 @@
     {"id": "manifest", "const": "MANIFEST", "kind": "private_name", "name": "tempctrl_sync_manifest", "category": "aux", "desc": "部署同步清单"},
     {"id": "deploy_stamp", "const": "DEPLOY_STAMP", "kind": "private_name", "name": "tempctrl_deploy_stamp", "category": "aux", "desc": "自动更新时间戳"},
     {"id": "wd_spawn", "const": "WD_SPAWN", "kind": "private_name", "name": "tempctrl_wd_spawn", "category": "aux", "desc": "看门狗拉起冷却时间戳"},
-    {"id": "config", "const": "CONFIG", "kind": "private_name", "name": "profile.conf", "category": "config", "desc": "配置文件（R20 由 check_params 断言与 params 定义同名）"}
+    {"id": "config", "const": "CONFIG", "kind": "private_name", "name": "profile.conf", "category": "config", "desc": "配置文件（R20 由 check_params 断言与 params 定义同名）"},
+    {"id": "cmd", "const": "CMD", "kind": "absolute", "value": "/data/local/tmp/tempctrl_cmd", "category": "ipc", "desc": "命令文件（daemon 写 / 钩子读）"},
+    {"id": "cmd_tmp", "const": "CMD_TMP", "kind": "absolute", "value": "/data/local/tmp/tempctrl_cmd.tmp", "category": "ipc", "desc": "命令文件原子写临时文件（daemon 建）"},
+    {"id": "cmd_ack", "const": "CMD_ACK", "kind": "absolute", "value": "/data/local/tmp/tempctrl_cmd_ack", "category": "ipc", "desc": "命令确认（钩子写 / daemon 读）"},
+    {"id": "cmd_version", "const": "CMD_VERSION", "kind": "literal", "value": "v1", "category": "ipc", "desc": "命令文件协议版本"}
   ],
   "cleanup": {
     "sourceNote": "卸载清理清单按执行面拆分，全部由本文件生成；各面集合不同是既有行为（C 端不删私有目录、脚本补三类、app 另清私有目录），不要为求一致而合并。",
-    "daemon": ["status_b6", "status_b7", "status_b6_tmp", "status_b7_tmp", "uiprefs", "service_log", "lock_fallback", "script_modern", "script_ksu", "log_fallback", "bt_req", "temp_stop", "last_dev", "bin_new", "bin_new_app", "bin_prev"],
-    "service_script": ["bin", "bin_new", "bin_new_app", "bin_prev", "status_b6", "status_b7", "status_b6_tmp", "status_b7_tmp", "uiprefs", "service_log", "lock_fallback", "last_dev", "script_modern", "script_ksu", "log_fallback", "bt_req", "temp_stop"],
-    "app": ["script_modern", "script_ksu", "bin", "bin_new", "bin_new_app", "bin_prev", "lock_fallback", "status_b6", "status_b7", "status_b6_tmp", "status_b7_tmp", "uiprefs", "service_log", "last_dev", "log_fallback", "bt_req", "temp_stop"],
+    "daemon": ["status_b6", "status_b7", "status_b6_tmp", "status_b7_tmp", "uiprefs", "service_log", "lock_fallback", "script_modern", "script_ksu", "log_fallback", "bt_req", "temp_stop", "last_dev", "bin_new", "bin_new_app", "bin_prev", "cmd", "cmd_tmp", "cmd_ack"],
+    "service_script": ["bin", "bin_new", "bin_new_app", "bin_prev", "status_b6", "status_b7", "status_b6_tmp", "status_b7_tmp", "uiprefs", "service_log", "lock_fallback", "last_dev", "script_modern", "script_ksu", "log_fallback", "bt_req", "temp_stop", "cmd", "cmd_tmp", "cmd_ack"],
+    "app": ["script_modern", "script_ksu", "bin", "bin_new", "bin_new_app", "bin_prev", "lock_fallback", "status_b6", "status_b7", "status_b6_tmp", "status_b7_tmp", "uiprefs", "service_log", "last_dev", "log_fallback", "bt_req", "temp_stop", "cmd", "cmd_tmp", "cmd_ack"],
     "app_private": ["lock_private", "log", "data", "manifest", "deploy_stamp", "wd_spawn", "temp_stop_boot", "coldmax"]
   }
 }
