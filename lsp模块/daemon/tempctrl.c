@@ -5886,8 +5886,9 @@ static int main_loop(void) {
 
 // ======================== WebUI 曲线数据 ========================
 // 每 1s 追加 1 行（行格式见 WEBUI_ROW_FMT / WEBUI_DATA_COLS，语义见 app/逻辑说明.md §7.1）；
-// 每 WEBUI_COMPACT_EVERY 行压缩一次（删最旧行，文件 720~780 行）。
-#define WEBUI_COMPACT_EVERY 60   // 每追加 60 行（≈60s）压缩一次，文件最多膨胀到 720+60=780 行
+// 每 WEBUI_COMPACT_EVERY 行压缩一次（删最旧行）。app 尾读 256KB、只解析最近 720 行，
+// 故文件膨胀到 720+600=1320 行（每行 ≤128B，≤169KB）仍不影响显示；压缩写量降为 1/10。
+#define WEBUI_COMPACT_EVERY 600  // 每追加 600 行（≈10min）压缩一次；断联无新行时不触发
 static FILE *webui_fp = NULL;              // WebUI 曲线文件的常驻追加句柄（"a"=O_APPEND）
 
 // 一块采样在本拍的快照：采集在循环开头（控制块要用新鲜缓存），写行在控制块之后
@@ -6672,12 +6673,66 @@ static int timerfd_drain(int fd) {
     return n == (ssize_t)sizeof(exp);
 }
 
-/** 按当前 RAMP_DISPATCH/RATE_LIMIT_FAN 重装下发定时器；间隔未变则不重装（保持节拍相位）。 */
-static int sync_dispatch_timer(int fd, int *cur_ms) {
-    int ms = ramp_dispatch_interval_ms();
-    if (ms == *cur_ms) return 0;
-    if (timerfd_arm_periodic(fd, ms) != 0) return -1;
-    *cur_ms = ms;
+/** 停止定时器（it_value/it_interval 全 0 = disarmed）。 */
+static int timerfd_disarm(int fd) {
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    return timerfd_settime(fd, 0, &its, NULL) == 0 ? 0 : -1;
+}
+
+/** 一次性装载：delay_ms 后到期（<=0 表示立即，用 1ns 触发）。 */
+static int timerfd_arm_once(int fd, long long delay_ms) {
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    if (delay_ms <= 0) {
+        its.it_value.tv_nsec = 1;
+    } else {
+        its.it_value.tv_sec  = (time_t)(delay_ms / 1000);
+        its.it_value.tv_nsec = (long)(delay_ms % 1000) * 1000000L;
+    }
+    return timerfd_settime(fd, 0, &its, NULL) == 0 ? 0 : -1;
+}
+
+/** 下发定时器状态：复现「自启动起周期触发」的相位，但仅在有待发 ramp 时武装。 */
+struct DispatchTimer {
+    int interval_ms;     // 当前配置间隔（首次同步时初始化）
+    long long base_ms;   // 虚拟周期基准（首次同步/间隔变更时刻）
+    long long next_ms;   // 已装载的绝对到期（armed=0 时无效）
+    int armed;
+};
+
+/**
+ * 同步下发定时器：无待发 ramp 时 disarm（消除 1667ms 空转唤醒）；有待发时按「原常驻周期
+ * 定时器」的虚拟相位武装下一次到期，触发时刻与原自由运行定时器一致（零时序变化）。
+ * 间隔变更沿用旧语义：丢弃未走完的本轮，并从此刻重置相位。
+ */
+static int sync_dispatch_timer(int fd, struct DispatchTimer *dt) {
+    long long now = mono_ms();
+    int interval = ramp_dispatch_interval_ms();
+    if (dt->interval_ms == 0) {          // 首次同步：只建相位，不清启动时已登记的 ramp
+        dt->interval_ms = interval;
+        dt->base_ms = now;
+    } else if (interval != dt->interval_ms) {
+        ramp_slots_left = 0;             // 间隔变更：丢弃本轮（同旧语义）
+        if (dt->armed) { timerfd_disarm(fd); dt->armed = 0; }
+        dt->interval_ms = interval;
+        dt->base_ms = now;
+        dt->next_ms = 0;
+    }
+    if (ramp_slots_left <= 0) {
+        if (dt->armed) {
+            if (timerfd_disarm(fd) != 0) return -1;
+            dt->armed = 0;
+        }
+        return 0;
+    }
+    // 下一次虚拟到期 = base + ceil((now-base)/interval)*interval（首次为 base+interval）。
+    long long next = dt->base_ms + ((now - dt->base_ms) / dt->interval_ms + 1) * dt->interval_ms;
+    if (!dt->armed || next != dt->next_ms) {
+        if (timerfd_arm_once(fd, next - now) != 0) return -1;
+        dt->armed = 1;
+        dt->next_ms = next;
+    }
     return 0;
 }
 
@@ -6789,12 +6844,12 @@ static void run_main_loop(struct MainCtx *ctx) {
     int tfd_tick = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     int tfd_dispatch = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     int use_timerfd = (tfd_tick >= 0 && tfd_dispatch >= 0);
-    int dispatch_ms = 0;
+    struct DispatchTimer dt = {0};
     long long next_disp_ms = 0;
     if (use_timerfd
             && timerfd_arm_periodic(tfd_tick, 1000) != 0) use_timerfd = 0;
     if (use_timerfd
-            && sync_dispatch_timer(tfd_dispatch, &dispatch_ms) != 0) use_timerfd = 0;
+            && sync_dispatch_timer(tfd_dispatch, &dt) != 0) use_timerfd = 0;
     if (!use_timerfd) {
         write_log("定时器 创建或装载失败（tick=%d dispatch=%d errno=%d），退化为 1s 节拍",
                   tfd_tick, tfd_dispatch, errno);
@@ -6806,6 +6861,10 @@ static void run_main_loop(struct MainCtx *ctx) {
     int first_iter = 1;   // 首拍立即执行（与改造前的 while 首轮一致）
     while (running) {
         int tick_due = 1, disp_due = 1;
+        // dispatch 定时器只在有待下发 ramp 时 arm，队列空即 disarm（消除 1667ms 空转唤醒）；
+        // 有待发时按虚拟周期相位武装，触发时刻与原自由运行定时器一致。放在 wait 之前，
+        // 保证下一拍定时器状态正确；间隔热更新的丢弃/重相位在函数内处理。
+        if (use_timerfd) sync_dispatch_timer(tfd_dispatch, &dt);
         if (!first_iter) {
             if (use_timerfd) {
                 if (!wait_timer_events(tfd_tick, tfd_dispatch, &tick_due, &disp_due)) break;
@@ -6827,15 +6886,6 @@ static void run_main_loop(struct MainCtx *ctx) {
             if (disp_due) ramp_tick();
             continue;
         }
-        // 配置热重载可能改了 RAMP_DISPATCH / RATE_LIMIT_FAN：每拍核对下发间隔。
-        // 间隔真的变了就丢弃未走完的本轮——份数/步长在登记时已冻结，继续按新间隔发
-        // 会把本轮拖到 5s 窗口之外；下一控制周期会按新值重新登记。
-        if (use_timerfd) {
-            int old_ms = dispatch_ms;
-            sync_dispatch_timer(tfd_dispatch, &dispatch_ms);
-            if (old_ms != 0 && dispatch_ms != old_ms) ramp_slots_left = 0;
-        }
-
         reap_am_children();   // 每拍回收，断联 continue 的拍也不漏
         sample_webui_inputs();   // 每 1s 采集（控制块用新鲜缓存；写行在 5s 控制块之后）
         write_coldmax_hint(); // 每 1s 核对生效制冷上限，变了才写给 app（定 KI 曲线横轴）

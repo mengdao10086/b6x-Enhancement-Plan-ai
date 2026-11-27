@@ -38,9 +38,29 @@ OUT="$2"
 
 # -Oz 代替 -O2：体积优先（守护程序是 5s 周期的轻负载循环，性能余量充足）；
 # --icf=safe：lld 的安全等同代码折叠，只合并确定等价的函数，不做 --icf=all 的激进合并。
+# --hash-style=gnu 去 SysV .hash；--pack-dyn-relocs=android 压缩 .rela（需 API 23+，minSdk 25 满足）；
+# -fno-ident 去编译器版本串。三者合计约 -1.9KB。
 "$CC" \
     -Oz \
+    -fno-ident \
     -ffunction-sections -fdata-sections \
     -Wl,--gc-sections -Wl,--strip-all -Wl,--icf=safe \
+    -Wl,--hash-style=gnu -Wl,--pack-dyn-relocs=android \
     -fno-unwind-tables -fno-asynchronous-unwind-tables \
     -o "$OUT" "$SRC" -lm
+
+# --strip-sections 不是链接器参数：用 llvm-objcopy 后处理删除节头表（程序头保留，加载器不受影响），
+# 再省约 2.2KB。找不到 objcopy（或显式 OBJCOPY=空）时跳过，只损失体积、不影响运行。
+OBJCOPY="${OBJCOPY:-}"
+if [ -z "$OBJCOPY" ]; then
+    for cand in "$(dirname "$CC")/llvm-objcopy" "$(dirname "$CC")/llvm-objcopy.exe"; do
+        if [ -x "$cand" ]; then OBJCOPY="$cand"; break; fi
+    done
+fi
+if [ -n "$OBJCOPY" ]; then
+    "$OBJCOPY" --strip-sections "$OUT" "$OUT.stripped"
+    mv "$OUT.stripped" "$OUT"
+    chmod 755 "$OUT" 2>/dev/null || true
+else
+    echo "warning: llvm-objcopy not found; skip --strip-sections" >&2
+fi
