@@ -62,7 +62,7 @@
 
 ### 可靠性
 
-- 模块用目录级 `FileObserver`（CREATE/MOVED_TO/MODIFY/CLOSE_WRITE）监听，另以 1s 轮询兜底；按 `session + seq` 去重，重复命令只回确认、不重复执行。
+- 模块用**文件级** `FileObserver` 监听（`/data/local/tmp` 对宿主是 0771 不可读，目录级监听必然 EACCES；文件 0666 可读）。daemon 的 `rename` 替换 inode 后，模块收到 DELETE_SELF/IGNORED 即 `stopWatching()+startWatching()` 重挂（限频防风暴）；另以 1s 轮询兜底。按 `session + seq` 去重，重复命令只回确认、不重复执行。
 - daemon 未收到确认时，用**同一 seq** 重写命令文件（退避 1.5s→30s），促使模块重新读取并确认；模块重启时启动即读残留命令。同 seq 保证模块不会重复执行，命令不因短暂无响应而丢弃。
 - 命令是**绝对目标**（非增量），中间份丢失不会累积误差，最终目标由后续份或重试补齐。
 - 设备切换时丢弃旧设备的待确认目标，新目标由后续控制周期下发。

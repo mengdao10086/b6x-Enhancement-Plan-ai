@@ -19,18 +19,24 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileReader;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.lang.reflect.Method;
-import java.util.UUID;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -89,6 +95,16 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile boolean bleConnected = false;  // BLE 连接状态（供写 status 文件）
     private static volatile long bleConnectedTimestamp = 0; // 连接 Unix 时间戳（CONNECTED_AT）
     private static String currentStatusFile = STATUS_FILE_B6; // 当前选中的 status 文件
+    private static File currentStatusFileObj = new File(STATUS_FILE_B6);       // File 复用：每秒 tick 不新建
+    private static File currentStatusTmpFileObj = new File(STATUS_FILE_B6 + ".tmp");
+    // status 原子写闩锁：/data/local/tmp 对宿主只有 x 无 r/w，.tmp 创建必然失败；
+    // 首次失败后固定直写，进程内不再重试（即使目录权限后来恢复也不重新探测）。
+    private static volatile boolean statusAtomicWriteBroken = false;
+    // 每秒 tick 的复用缓冲：writeStatusFile 为 synchronized，单线程复用安全。
+    private static final StringBuilder sStatusSb = new StringBuilder(1024);
+    private static final char[] sStatusChars = new char[2048];
+    private static final CharsetEncoder sStatusEncoder = StandardCharsets.UTF_8.newEncoder();
+    private static final ByteBuffer sStatusByteBuf = ByteBuffer.allocate(8192);
     private static volatile Object lastWaspWingInfo = null;  // 散热器全参数回传状态
 
     // ========== gatt 有效性跟踪 + 锁死自愈 ==========
@@ -526,33 +542,115 @@ public class MainHook implements IXposedHookLoadPackage {
     // 文件在 /data/local/tmp（与 status/bt_req 同目录，daemon 预建 0666）：
     //   PATH_CMD      一行 "v1 <session> <seq> <mode> <temperature> <windOC> <coldOC> <windLevel> 0 0"
     //   PATH_CMD_ACK  一行 "v1 <session> <seq>"（模块执行后回写）
-    // 目录级 FileObserver 捕获 rename 的 MOVED_TO；另以 300ms 轮询兜底（部分 ROM 拒绝目录监听）。
+    // 目录级监听不可用：/data/local/tmp 对宿主是 0771（只有 x 无 r），inotify_add_watch(目录)
+    // 需要目录 read 权限，必然 EACCES。改为监听文件本身（0666 可读，只需 read 权限）。
+    // daemon 以 tmp+rename 原子替换：旧 inode 的监听收到 DELETE_SELF/IN_IGNORED 后失联，
+    // 必须 stopWatching()+startWatching() 重挂（Android 16 的 startWatching 在 mDescriptors
+    // 非空时是 no-op）；重挂限频防风暴。1s mtime 轮询保留为唯一兜底通道。
     private static final Object IPC_LOCK = new Object();
+    private static final Object IPC_OBSERVER_LOCK = new Object();
+    private static final File IPC_CMD_FILE = new File(Protocol.PATH_CMD);
+    private static final int IPC_CMD_EVENT_MASK = FileObserver.CREATE | FileObserver.MOVED_TO
+            | FileObserver.MODIFY | FileObserver.CLOSE_WRITE | FileObserver.ATTRIB
+            | FileObserver.DELETE | FileObserver.DELETE_SELF | FileObserver.MOVE_SELF;
+    private static final int IPC_EVENT_IGNORED = 0x8000;   // inotify IN_IGNORED（FileObserver 未公开）
+    private static final long IPC_REARM_WINDOW_MS = 10000;
+    private static final int IPC_REARM_MAX_PER_WINDOW = 30;      // 3 次/秒上限
+    private static final long IPC_OBSERVER_IDLE_REARM_MS = 30000;
     private static FileObserver sIpcObserver = null;
+    private static volatile boolean sIpcWatching = false;
+    private static volatile long sIpcLastEventAtMs = 0;
+    private static long sIpcRearmWindowAtMs = 0;
+    private static long sIpcRearmBlockedUntilMs = 0;
+    private static int sIpcRearmCount = 0;
+    private static boolean sIpcRearmStormLogged = false;
+    private static boolean sIpcArmFailLogged = false;
     private static long sIpcLastSession = 0;
     private static int sIpcLastSeq = 0;
     private static long sIpcLastMtime = 0;
 
-    /** 注册命令文件监听；目录级监听可捕获 rename 产生的 MOVED_TO。 */
+    /** 注册命令文件监听；监听文件本身（目录不可读，无法做目录级监听）。 */
     private static void registerIpcCommandObserver() {
         handleIpcCommand("启动残留");
-        try {
-            final File cmdFile = new File(Protocol.PATH_CMD);
-            File dir = cmdFile.getParentFile();
-            if (dir == null || sIpcObserver != null) return;
-            sIpcObserver = new FileObserver(dir.getAbsolutePath(),
-                    FileObserver.CREATE | FileObserver.MOVED_TO
-                            | FileObserver.MODIFY | FileObserver.CLOSE_WRITE) {
+        synchronized (IPC_OBSERVER_LOCK) {
+            if (sIpcObserver != null) return;
+            sIpcLastEventAtMs = System.currentTimeMillis();
+            sIpcObserver = new FileObserver(IPC_CMD_FILE.getAbsolutePath(), IPC_CMD_EVENT_MASK) {
                 @Override
                 public void onEvent(int event, String path) {
-                    if (path == null || !cmdFile.getName().equals(path)) return;
-                    handleIpcCommand("命令文件");
+                    sIpcLastEventAtMs = System.currentTimeMillis();
+                    handleIpcCommand("命令文件事件");
+                    boolean invalidated = (event & (FileObserver.DELETE_SELF
+                            | FileObserver.MOVE_SELF)) != 0
+                            || ((event & IPC_EVENT_IGNORED) != 0 && !sIpcWatching);
+                    if (invalidated) {
+                        sIpcWatching = false;   // inode 已被替换/删除，必须重挂
+                        armIpcCommandObserver("文件被替换");
+                    }
                 }
             };
-            sIpcObserver.startWatching();
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + " 注册命令文件监听失败（已用 300ms 轮询兜底）: " + t.getMessage());
         }
+        armIpcCommandObserver("启动");
+    }
+
+    /** 挂/重挂监听；限频，失败或文件未就绪留给 1s 轮询补挂。 */
+    private static void armIpcCommandObserver(String reason) {
+        synchronized (IPC_OBSERVER_LOCK) {
+            if (sIpcObserver == null || sIpcWatching) return;
+            if (!IPC_CMD_FILE.isFile()) return;   // daemon 未就绪：轮询时再挂
+            long now = System.currentTimeMillis();
+            if (!ipcRearmAllowed(now)) return;
+            try {
+                // Android 16：mDescriptors 非空时 startWatching 是 no-op，先 stop 复位
+                sIpcObserver.stopWatching();
+                sIpcObserver.startWatching();
+                sIpcWatching = true;
+                sIpcRearmStormLogged = false;
+                if (verboseLogAllowed() && !"启动".equals(reason)) {
+                    XposedBridge.log(TAG + " 命令文件监听已重挂（" + reason + "）");
+                }
+            } catch (Throwable t) {
+                sIpcWatching = false;
+                if (!sIpcArmFailLogged) {
+                    sIpcArmFailLogged = true;
+                    XposedBridge.log(TAG + " 命令文件监听挂载失败（1s 轮询兜底）: "
+                            + t.getMessage());
+                }
+            }
+        }
+    }
+
+    /** 轮询侧自愈：daemon 晚启动、或监听静默失效时补挂（30s 无事件视为可疑）。 */
+    private static void maybeRearmIpcObserver() {
+        if (sIpcObserver == null) return;
+        long now = System.currentTimeMillis();
+        if (!sIpcWatching) {
+            armIpcCommandObserver("轮询补挂");
+        } else if (now - sIpcLastEventAtMs >= IPC_OBSERVER_IDLE_REARM_MS) {
+            synchronized (IPC_OBSERVER_LOCK) {
+                sIpcWatching = false;
+            }
+            armIpcCommandObserver("长时间无事件");
+        }
+    }
+
+    /** 重挂窗口限频（调用方持有 IPC_OBSERVER_LOCK）。 */
+    private static boolean ipcRearmAllowed(long now) {
+        if (now < sIpcRearmBlockedUntilMs) return false;
+        if (sIpcRearmWindowAtMs == 0 || now - sIpcRearmWindowAtMs >= IPC_REARM_WINDOW_MS) {
+            sIpcRearmWindowAtMs = now;
+            sIpcRearmCount = 0;
+        }
+        if (sIpcRearmCount >= IPC_REARM_MAX_PER_WINDOW) {
+            sIpcRearmBlockedUntilMs = sIpcRearmWindowAtMs + IPC_REARM_WINDOW_MS;
+            if (!sIpcRearmStormLogged) {
+                sIpcRearmStormLogged = true;
+                XposedBridge.log(TAG + " 命令文件监听重挂过于频繁，暂停至下一窗口（1s 轮询兜底）");
+            }
+            return false;
+        }
+        sIpcRearmCount++;
+        return true;
     }
 
     /** 读命令文件并执行；按 session+seq 去重。返回 true=有效命令（无论是否重复）。 */
@@ -609,7 +707,8 @@ public class MainHook implements IXposedHookLoadPackage {
     /** 1s 兜底轮询（挂在既有状态写线程上）：只在 cmd 文件 mtime 变化时读取（seq 去重防重复执行）。 */
     private static void pollIpcCommand() {
         try {
-            long mt = new File(Protocol.PATH_CMD).lastModified();
+            maybeRearmIpcObserver();
+            long mt = IPC_CMD_FILE.lastModified();
             if (mt != 0 && mt != sIpcLastMtime) {
                 sIpcLastMtime = mt;
                 handleIpcCommand("命令文件轮询");
@@ -708,7 +807,8 @@ public class MainHook implements IXposedHookLoadPackage {
         // BLE=1/2 覆盖为 BLE=0。连接/断连事件仍即时写（bleLastOwner!=0），mtime 判死兜底。
         if (!bleConnected && bleLastOwner == 0) return;
         try {
-            StringBuilder sb = new StringBuilder();
+            StringBuilder sb = sStatusSb;
+            sb.setLength(0);
             // status 文件各字段的语义与量纲见 ../README.md 的 status 协议表
             int bleVal = bleConnected ? bleOwnerCode() : 0;
             sb.append(Protocol.STF_BLE).append(bleVal).append("\n");
@@ -774,25 +874,48 @@ public class MainHook implements IXposedHookLoadPackage {
             }
 
             // 跨进程写竞争：先写临时文件 (.tmp) 再原子 rename 替换目标，读者只看到完整内容。
-            byte[] data = sb.toString().getBytes();
+            // 编码复用 char[]/byte[]；任何异常或溢出回退 getBytes，输出字节一致（UTF-8）。
+            ByteBuffer encoded = encodeStatusUtf8(sb);
+            byte[] data;
+            int dataOff;
+            int dataLen;
+            if (encoded != null) {
+                data = encoded.array();
+                dataOff = encoded.arrayOffset() + encoded.position();
+                dataLen = encoded.remaining();
+            } else {
+                data = sb.toString().getBytes(StandardCharsets.UTF_8);
+                dataOff = 0;
+                dataLen = data.length;
+            }
+
             boolean atomicOk = false;
-            try {
-                File tmp = new File(currentStatusFile + ".tmp");
-                FileOutputStream fos = new FileOutputStream(tmp);
-                fos.write(data);
-                fos.close();
-                File dst = new File(currentStatusFile);
-                if (tmp.renameTo(dst)) {
-                    atomicOk = true;
-                } else {
-                    tmp.delete();
+            if (!statusAtomicWriteBroken) {
+                File tmp = currentStatusTmpFileObj;
+                try {
+                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                        fos.write(data, dataOff, dataLen);
+                    }
+                    if (tmp.renameTo(currentStatusFileObj)) {
+                        atomicOk = true;
+                    } else {
+                        statusAtomicWriteBroken = true;
+                        XposedBridge.log(TAG + " status 原子写不可用（rename 失败），进程内改直写");
+                    }
+                } catch (Throwable t) {
+                    // 目录无写权限时 .tmp 创建必然失败：闩锁后不再每秒重试
+                    statusAtomicWriteBroken = true;
+                    XposedBridge.log(TAG + " status 原子写不可用（"
+                            + t.getClass().getSimpleName() + "），进程内改直写: " + t.getMessage());
+                } finally {
+                    if (!atomicOk) {
+                        try { tmp.delete(); } catch (Throwable ignored) { }
+                    }
                 }
-            } catch (Throwable t) {
-                // 原子写不可行（目录无写权限等）→ 走直接覆盖写兜底
             }
             if (!atomicOk) {
-                FileOutputStream direct = new FileOutputStream(currentStatusFile);
-                direct.write(data);
+                FileOutputStream direct = new FileOutputStream(currentStatusFileObj);
+                direct.write(data, dataOff, dataLen);
                 direct.close();
             }
             // 写入成功：此前失败则补一条恢复（状态翻转才打）
@@ -808,6 +931,28 @@ public class MainHook implements IXposedHookLoadPackage {
                         + " 异常类型=" + e.getClass().getSimpleName()
                         + " msg=" + e.getMessage());
             }
+        }
+    }
+
+    /**
+     * 把 status 内容编码进复用缓冲，返回有效区间 [position, limit)。
+     * 任何异常、畸形字符或容量不足都返回 null，由调用方回退 getBytes（输出一致）。
+     */
+    private static ByteBuffer encodeStatusUtf8(StringBuilder sb) {
+        try {
+            int n = sb.length();
+            if (n > sStatusChars.length) return null;
+            sb.getChars(0, n, sStatusChars, 0);
+            sStatusByteBuf.clear();
+            sStatusEncoder.reset();
+            if (!sStatusEncoder.encode(CharBuffer.wrap(sStatusChars, 0, n), sStatusByteBuf, true)
+                    .isUnderflow()) {
+                return null;
+            }
+            sStatusByteBuf.flip();
+            return sStatusByteBuf;
+        } catch (Throwable t) {
+            return null;
         }
     }
 
@@ -1613,12 +1758,16 @@ public class MainHook implements IXposedHookLoadPackage {
         if (isB6X || isB6XNew) {
             appKind = 6;
             currentStatusFile = STATUS_FILE_B6;
+            currentStatusFileObj = new File(currentStatusFile);
+            currentStatusTmpFileObj = new File(currentStatusFile + ".tmp");
             isNewB6App = isB6XNew;
             lastDevFile = lastDevFileFor(isB6XNew ? PACKAGE_B6X_NEW : PACKAGE_B6X);
             btOnAtFile = btOnAtFileFor(isB6XNew ? PACKAGE_B6X_NEW : PACKAGE_B6X);
         } else {
             appKind = 7;
             currentStatusFile = STATUS_FILE_B7;
+            currentStatusFileObj = new File(currentStatusFile);
+            currentStatusTmpFileObj = new File(currentStatusFile + ".tmp");
             lastDevFile = lastDevFileFor(PACKAGE_B7X);
             btOnAtFile = btOnAtFileFor(PACKAGE_B7X);
             lastDevCodeFile = lastDevCodeFileFor(PACKAGE_B7X);
@@ -2212,19 +2361,63 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static final Object FETCH_LOOP_WRAP_LOCK = new Object();
 
-    /** 命令队列包装体：peek 空时 sleep 50ms；instanceof 即「已包装」判据。 */
+    /**
+     * 命令队列包装体：peek 空时等待入队通知（1s 超时兜底，防漏通知导致命令不执行）。
+     * 入队路径 add/offer/addAll 全部覆盖；ConcurrentLinkedQueue 没有其它入队方法。
+     * instanceof 即「已包装」判据。
+     */
     private static final class WrappedFetchQueue extends ConcurrentLinkedQueue<Object> {
+        private static final long IDLE_WAIT_MS = 1000;
+
         @Override
         public Object peek() {
             Object result = super.peek();
-            if (result == null) {
-                try {
-                    Thread.sleep(50);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+            if (result != null) return result;
+            synchronized (this) {
+                // 双重检查：首次 peek 与进入等待之间可能已入队
+                result = super.peek();
+                if (result == null) {
+                    try {
+                        wait(IDLE_WAIT_MS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return null;
+                    }
+                    result = super.peek();
                 }
             }
             return result;
+        }
+
+        @Override
+        public boolean offer(Object e) {
+            boolean added = super.offer(e);
+            if (added) wakeup();
+            return added;
+        }
+
+        @Override
+        public boolean add(Object e) {
+            return offer(e);   // CLQ.add 语义即 offer，避免重复通知
+        }
+
+        @Override
+        public boolean addAll(Collection<?> c) {
+            if (c.isEmpty()) return false;
+            boolean changed = super.addAll(c);
+            if (changed) wakeup();
+            return changed;
+        }
+
+        /** 非阻塞 peek（守护线程用，避免等待影响接管判定与自愈时延）。 */
+        Object peekNoWait() {
+            return super.peek();
+        }
+
+        private void wakeup() {
+            synchronized (this) {
+                notifyAll();
+            }
         }
     }
 
@@ -2254,7 +2447,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 // volatile 字段，替换后运行中的协程线程立即可见
                 XposedHelpers.setObjectField(ctrl, queueFieldName(), wrapped);
                 if (verboseLogAllowed())
-                    XposedBridge.log(TAG + " runFetchLoop 队列已替换（空待 sleep 50ms）");
+                    XposedBridge.log(TAG + " runFetchLoop 队列已替换（空待入队通知，1s 兜底）");
             } catch (Throwable t) {
                 XposedBridge.log(TAG + " runFetchLoop 队列替换失败: " + t.getMessage());
             }
@@ -3889,7 +4082,9 @@ public class MainHook implements IXposedHookLoadPackage {
                                 if (q != null) {
                                     // peek 只取一次存局部变量，消除"判断后二次 peek"的双消费窗口；
                                     // 接管仅当同一队首停留超过 QUEUE_TAKEOVER_MS。
-                                    Object head = q.peek();
+                                    // 包装队列的 peek 会等待入队通知，守护线程必须用非阻塞版本。
+                                    Object head = (q instanceof WrappedFetchQueue)
+                                            ? ((WrappedFetchQueue) q).peekNoWait() : q.peek();
                                     long nowMs = System.currentTimeMillis();
                                     if (head != null) pollMs = CONSUMER_POLL_MS;   // 有积压：恢复 250ms
                                     if (head != null && head == headSeen) {
@@ -4392,7 +4587,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     /** 调用 getter，结果非 null 时追加 "KEY=value" 行（key 为含 '=' 的协议前缀）。 */
     private static void appendGetterValue(StringBuilder sb, Object info, String getter, String key) {
-        Object value = XposedHelpers.callMethod(info, getter);
+        Object value = callGetter(info, getter);
         if (value != null) {
             sb.append(key).append(value).append("\n");
         }
@@ -4400,7 +4595,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     /** 调用 getter，结果非 null 时按 ×10 追加 "KEY=value" 行（key 为含 '=' 的协议前缀）。 */
     private static void appendTenthValue(StringBuilder sb, Object info, String getter, String key) {
-        Object value = XposedHelpers.callMethod(info, getter);
+        Object value = callGetter(info, getter);
         if (value != null) {
             sb.append(key).append(((Number) value).intValue() * 10).append("\n");
         }
@@ -4423,7 +4618,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void appendColdSanitizedGuarded(StringBuilder sb, Object info, String getter,
                                                    String key, int cap) {
         try {
-            Object v = XposedHelpers.callMethod(info, getter);
+            Object v = callGetter(info, getter);
             if (!(v instanceof Number)) return;
             int raw = ((Number) v).intValue();
             if (raw > cap) {
@@ -4456,8 +4651,8 @@ public class MainHook implements IXposedHookLoadPackage {
     /** COLD_TEMP 由两个 getter 组合，单独隔离，失败只丢这一行。 */
     private static void appendColdTemp(StringBuilder sb, Object info) {
         try {
-            Object cold = XposedHelpers.callMethod(info, "getTemperature");
-            Object coldDec = XposedHelpers.callMethod(info, "getTemperatureDecimal");
+            Object cold = callGetter(info, "getTemperature");
+            Object coldDec = callGetter(info, "getTemperatureDecimal");
             if (cold == null || coldDec == null) return;
             // 用 Number.intValue() 兼容 Byte/Short/Integer 等返回值类型
             int c = ((Number) cold).intValue();
@@ -4468,6 +4663,38 @@ public class MainHook implements IXposedHookLoadPackage {
                     .append("\n");
         } catch (Throwable t) {
             logGetterFailure("COLD_TEMP", "getTemperature/getTemperatureDecimal", t);
+        }
+    }
+
+    // ========== getter Method 缓存（每秒 tick 复用）==========
+    // XposedHelpers.callMethod 每次都要拼缓存 key 再查表；这里按 (Class, name) 缓存解析结果。
+    // 解析沿用 findMethodBestMatch（与 callMethod 同一算法），异常包装也保持一致。
+    private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Method>> sGetterMethods =
+            new ConcurrentHashMap<>();
+
+    private static Object callGetter(Object info, String getter) {
+        Class<?> cls = info.getClass();
+        ConcurrentHashMap<String, Method> forClass = sGetterMethods.get(cls);
+        if (forClass == null) {
+            ConcurrentHashMap<String, Method> created = new ConcurrentHashMap<>();
+            ConcurrentHashMap<String, Method> prev = sGetterMethods.putIfAbsent(cls, created);
+            forClass = (prev != null) ? prev : created;
+        }
+        Method method = forClass.get(getter);
+        if (method == null) {
+            method = XposedHelpers.findMethodBestMatch(cls, getter);
+            forClass.put(getter, method);
+        }
+        try {
+            return method.invoke(info);
+        } catch (InvocationTargetException e) {
+            // 解包为 getter 原始异常（与 callMethod 的语义一致；失败路径只影响该行是否写出）
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+            if (cause instanceof Error) throw (Error) cause;
+            throw new RuntimeException(cause);
+        } catch (IllegalAccessException e) {
+            throw new IllegalAccessError(e.getMessage());
         }
     }
 
