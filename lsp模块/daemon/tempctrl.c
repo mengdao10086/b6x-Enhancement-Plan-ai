@@ -5920,6 +5920,8 @@ static long webui_epoch_now = 0;
 static int webui_batt_now = -1;
 static int webui_cpu_now = -1;
 static int webui_conn_ok = 0;
+static int webui_conn_ok_prev = 0;   // 上一拍连接状态（0→1 边沿检测）
+static int reconnect_ctrl_due = 0;   // 连接恢复边沿：主循环本拍立即执行一次控制/对齐（P3）
 
 /** 本拍是否已采电池/CPU 温度（0=断联跳过；5s 控制块在连接恢复时据此补采一次） */
 static int temps_sampled_tick = 0;
@@ -5948,7 +5950,10 @@ static void sample_webui_inputs(void) {
     status_seq++;   // 本拍采集序号：read_status_ble_both 只复用同序号的 status 元数据缓存（R40）
     webui_epoch_now = (long)time(NULL);
     read_cooler_params();   // 先读 status（温度采样不依赖它，重连判定依赖它）+ 更新 cooler_*/app_ble_connected
-    webui_conn_ok = app_ble_connected && is_app_alive();
+    int conn_ok = app_ble_connected && is_app_alive();
+    if (conn_ok && !webui_conn_ok_prev) reconnect_ctrl_due = 1;   // 0→1 边沿：不等 5s 块
+    webui_conn_ok_prev = conn_ok;
+    webui_conn_ok = conn_ok;
     temps_sampled_tick = 0;
     if (!webui_conn_ok) {
         // 断联：不采温度（保留上次缓存值）；首次仍建 zone 名单，保证重连首拍只读保留 zone
@@ -6947,6 +6952,11 @@ static void run_main_loop(struct MainCtx *ctx) {
         sample_webui_inputs();   // 每 1s 采集（控制块用新鲜缓存；写行在 5s 控制块之后）
         write_coldmax_hint(); // 每 1s 核对生效制冷上限，变了才写给 app（定 KI 曲线横轴）
         poll_bt_request();    // 每 1s 查开蓝牙请求，有新请求才执行一次命令链
+        if (reconnect_ctrl_due) {
+            // 连接恢复边沿：不等 5s 块，本拍立即执行一次控制与对齐（P3）；稳态节拍不变。
+            reconnect_ctrl_due = 0;
+            last_ctrl = 0;
+        }
 
         if (last_ctrl == 0 || mono_now() - last_ctrl >= 5) {
             last_ctrl = mono_now();

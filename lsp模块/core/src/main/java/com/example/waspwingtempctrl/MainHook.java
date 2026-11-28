@@ -149,14 +149,19 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile long linkDeadSinceMs = 0;     // 判死起点（ms）
     private static volatile int healLevel = 0;            // 0=正常,1=30s,2=60s,3=90s
     private static volatile long lastHealLogAt = 0;       // 分级动作日志限频
-    // ---- 重连熔断：每次实际发令计一次，连续 12 次仍无回传 → 熔断（不超时退出，30s 探测）----
+    // ---- 重连熔断：每次实际发令计一次，连续 12 次仍无回传 → 熔断（不超时退出，按退避表探测）----
     private static final int RECONNECT_FAIL_MAX = 12;
-    private static final long RECONNECT_INTERVAL_MS = 30000;  // 普通重连与熔断探测统一间隔
+    // ---- 后台重连退避（断连起算）：1s 首试 → 前 60s 每 6s → 之后每 15s；连接/回传成功复位 ----
+    private static final long RECONNECT_FIRST_DELAY_MS = 1000;
+    private static final long RECONNECT_FAST_MS = 6000;
+    private static final long RECONNECT_FAST_WINDOW_MS = 60000;
+    private static final long RECONNECT_SLOW_MS = 15000;
     private static volatile int reconnectFailStreak = 0;
     private static volatile boolean breakerOpen = false;
     private static volatile long breakerOpenedAtMs = 0;
     private static volatile int breakerProbeCount = 0;        // 熔断期探测次数（进 2h 摘要）
     private static volatile long lastAttemptAt = 0;           // 最近一次连接令时刻（ms；节拍基准）
+    private static volatile long disconnectSinceMs = 0;       // 本次断连起点（0=当前未断连）
     // ---- 最近一条命令参数（分级 1 软重写用；断连期也能重放最新目标）----
     private static volatile boolean hasLastCmd = false;
     private static volatile int lastCmdMode = 1, lastCmdTemp = 20, lastCmdWindOC = 0,
@@ -381,7 +386,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile int lastLoggedConnectState = Integer.MIN_VALUE;   // 上次日志时的 state（哨兵=未打印）
     private static volatile boolean needFreshObject = false;        // B：冷启动对象待换（取"类型已知"对象，markConnected 清）
     // appContext 由 Application.onCreate 钩子（主线程）写、tick 线程读 → volatile。
-    // 重连节拍已统一为 RECONNECT_INTERVAL_MS，不再读取屏幕状态。
+    // 重连节拍按断连退避表（1s/6s/15s），不再读取屏幕状态。
     private static volatile Context appContext = null;   // 宿主 Application Context（进程内常驻，仅用于取系统服务）
 
     // ========== P1：门禁有界自解（见 app/逻辑说明.md §1.2）==========
@@ -972,12 +977,22 @@ public class MainHook implements IXposedHookLoadPackage {
                         maybeClearStuckControllerState();
                     }
 
-                    // ③ 后台自动重连：统一 30s；熔断期同频探测，不看屏幕状态
+                    // ③ 后台自动重连：断连 1s 首试 → 前 60s 每 6s → 之后每 15s；回传/连接成功复位。
+                    //    半死连接（bleConnected 但判死）固定按最慢档探测，避免高频拆链。
                     boolean connDown = !bleConnected;
                     boolean deadButConnected = linkDead && bleConnected;
                     if ((connDown || deadButConnected) && lastDevice != null && !deviceLockedAlerted) {
                         long nowMs = System.currentTimeMillis();
-                        if (nowMs - lastAttemptAt >= RECONNECT_INTERVAL_MS) {
+                        if (connDown) {
+                            if (disconnectSinceMs == 0) {
+                                disconnectSinceMs = nowMs;
+                                lastAttemptAt = nowMs;   // 断连后 1s 首试
+                            }
+                        } else if (disconnectSinceMs != 0) {
+                            disconnectSinceMs = 0;       // 已连上（markConnected 也会清，此处兜底）
+                        }
+                        long interval = connDown ? reconnectIntervalMs(nowMs) : RECONNECT_SLOW_MS;
+                        if (nowMs - lastAttemptAt >= interval) {
                             tryReconnectOnce();   // 只发令（见 app/逻辑说明.md §1.2）
                         }
                     }
@@ -1176,7 +1191,7 @@ public class MainHook implements IXposedHookLoadPackage {
         reconnectFailStreak = RECONNECT_FAIL_MAX;   // 冻结在 12，探测不累加
         breakerProbeCount = 0;                      // 新一轮熔断从 0 计探测
         XposedBridge.log(TAG + " 重连失败计数 " + RECONNECT_FAIL_MAX + "/" + RECONNECT_FAIL_MAX
-                + "，进入熔断（30s 探测，直至回传）");
+                + "，进入熔断（按退避表探测，直至回传）");
     }
 
     /**
@@ -1212,6 +1227,7 @@ public class MainHook implements IXposedHookLoadPackage {
         breakerOpen = false;
         breakerOpenedAtMs = 0;
         breakerProbeCount = 0;
+        disconnectSinceMs = 0;           // 回传到达：断连退避复位
         if (wasDead) {
             String detail = wasBreaker
                     ? "（熔断" + (breakerMin > 0 ? "持续 " + breakerMin + " 分钟，" : "")
@@ -1300,6 +1316,16 @@ public class MainHook implements IXposedHookLoadPackage {
         return (appKind == 7) ? "E" : "connectGattWith";
     }
 
+    /** 断连后的当前重连间隔：1s 首试 → 前 60s 每 6s → 之后每 15s。只在 tick 线程调用。 */
+    private static long reconnectIntervalMs(long nowMs) {
+        long since = disconnectSinceMs;
+        if (since == 0) return RECONNECT_FIRST_DELAY_MS;
+        long elapsed = nowMs - since;
+        if (elapsed < RECONNECT_FIRST_DELAY_MS) return RECONNECT_FIRST_DELAY_MS;
+        if (elapsed < RECONNECT_FAST_WINDOW_MS) return RECONNECT_FAST_MS;
+        return RECONNECT_SLOW_MS;
+    }
+
     /**
      * 后台重连一次（只发令、只按限频记日志，绝不在重连过程中动 SDK 状态或主动断 gatt）。
      *
@@ -1308,7 +1334,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 任一反射失败只记录并按时间限频输出，绝不向 tick 循环抛出。
      */
     private static void tryReconnectOnce() {
-        lastAttemptAt = System.currentTimeMillis();   // 30s 节拍基准：早退（蓝牙未开/类加载器为空）也计入，避免每秒重入
+        lastAttemptAt = System.currentTimeMillis();   // 节拍基准：早退（蓝牙未开/类加载器为空）也计入，避免每秒重入
         try {
             if (appClassLoader == null) {
                 if (!loggedReconnectSkip) {
@@ -4514,6 +4540,8 @@ public class MainHook implements IXposedHookLoadPackage {
         reconnectFailStreak = 0;         // 新连接：熔断复位（连接成功的唯一正常出口之一）
         breakerOpen = false;
         breakerOpenedAtMs = 0;
+        disconnectSinceMs = 0;           // 新连接：断连退避复位
+        lastAttemptAt = 0;
         // breakerProbeCount 保留到 2h 摘要或 onLinkHealthy，避免恢复前的探测次数丢失
         bleConnectedTimestamp = System.currentTimeMillis() / 1000L;
         if (connectedModel != 6 && connectedModel != 7)
