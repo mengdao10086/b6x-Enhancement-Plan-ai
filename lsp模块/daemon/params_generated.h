@@ -57,6 +57,11 @@
  * 各层总开关自身同样不入表（PERF_ENABLED 默认 1，复位它会立刻自我重开）。 */
 #define CFG_PERF_DEFAULTS(X) \
     X(g_cfg.BATT_BASELINE, 350) \
+    X(g_cfg.soft_start_on, 1) \
+    X(g_cfg.soft_start_strength_p100, 7) \
+    X(g_cfg.time_comp_on, 1) \
+    X(g_cfg.time_comp_strength_p100, 3) \
+    X(g_cfg.time_comp_cap_p100, 50) \
     X(g_cfg.fan_rpm_min, 2000) \
     X(g_cfg.fan_rpm_max, 6000) \
     X(g_cfg.b7_fan_rpm_max, 6000) \
