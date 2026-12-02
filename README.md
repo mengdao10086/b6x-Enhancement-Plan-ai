@@ -11,7 +11,7 @@
 | 组件 | 路径 | 说明 | 状态 |
 |------|------|------|------|
 | **APK（GUI + lite）** | [lsp模块/](lsp模块/) | LSPosed 模块 + 原生/WebUI 两版界面；内置 C 守护程序 | 3.0 ✅ |
-| C 守护程序源码 | [lsp模块/daemon/](lsp模块/daemon/) | 智能温控，由 CI 编译后打包入上面的 APK | 已并入 APK |
+| C 守护程序源码 | [lsp模块/daemon/](lsp模块/daemon/) | 智能温控，由 CI 或本地 `build_local_apk.sh` 编译后打包入上面的 APK | 已并入 APK |
 ---
 
 ## 架构概览

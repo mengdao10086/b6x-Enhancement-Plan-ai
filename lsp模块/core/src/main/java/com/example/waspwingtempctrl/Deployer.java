@@ -31,7 +31,7 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public final class Deployer {
 
-    /** APK 内的 C 二进制（CI 注入，名字由 CI 决定，此处为接口约定）。 */
+    /** APK 内的 C 二进制（名字为打包约定；未做 C 编译注入的构建不含它，本地完整打包用 build_local_apk.sh）。 */
     public static final String BIN_ASSET = "tempctrl-arm64";
     /** 二进制最终落点（沿用 noexec 规避：模块目录挂载了 noexec，不能直接执行）。 */
     public static final String BIN_DEST = Protocol.PATH_BIN;
@@ -1090,7 +1090,8 @@ public final class Deployer {
             }
         } catch (IOException e) {
             throw new IOException("APK 内未找到 " + assetPath
-                    + "（二进制由 CI 注入，本地构建不会有）", e);
+                    + "（未做 C 编译注入的构建（如直接 ./gradlew assembleRelease）不含二进制；"
+                    + "本地完整打包用 build_local_apk.sh）", e);
         } finally {
             closeQuietly(in);
         }
@@ -1157,7 +1158,7 @@ public final class Deployer {
             // 取不到 APK 文件时间戳：无从判定清单是否过期，也就不写（脚本侧会退化为"不动作"）
             return null;
         }
-        // APK 内资源不完整（本地构建没有 CI 注入的 asset）：probe() 已有提示行，此处静默跳过
+        // APK 内资源不完整（未做 C 编译注入的构建不含 asset，如直接 ./gradlew assembleRelease）：probe() 已有提示行，此处静默跳过
         if (md5OfAssetOrEmpty(appContext, BIN_ASSET).isEmpty()
                 || md5OfAssetOrEmpty(appContext, SCRIPT_ASSET).isEmpty()) {
             return null;

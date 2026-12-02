@@ -13,7 +13,7 @@
   D 产物形态自检：C 头括号配平、X 宏实参个数、tempctrl.c 格式串转换符 vs 实参、
     **层默认值表覆盖面**（PERF/SYSFS 每个守护进程取值位要么在表里、要么在显式白名单里；
     表内默认值与定义一致；总开关不入表）→ 退出 1
-    （本机与 CI 均无 C 编译器，D 是编译期错误的替代检查）
+    （本机无宿主 C 编译器（cc/gcc/clang）；CI 的 ubuntu 有 gcc，E 断言在 CI 执行。D 是编译期错误的替代检查）
   E 跨端对拍：编译 lsp模块/daemon/ki_cut.h 的宿主程序，比对 参数定义/ki_cut_golden.json
     → 不一致退出 1；本机无 C 编译器时跳过（CI 的 ubuntu 有 gcc，必跑）
   F 配置行缓冲护栏：load_config 的配置读行缓冲字节数 ≥ 「KI_CUT 满点数、最大字段宽」的单行
