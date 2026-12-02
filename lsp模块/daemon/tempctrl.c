@@ -845,10 +845,11 @@ static int parse_int_cfg(const char *key, int val) {
     int n = (int)(sizeof(INT_CFG_KEYS) / sizeof(INT_CFG_KEYS[0]));
     for (int i = 0; i < n; i++) {
         if (strcmp(key, INT_CFG_KEYS[i].key) == 0) {
+            int old = *INT_CFG_KEYS[i].var;
             *INT_CFG_KEYS[i].var = clamp(val, INT_CFG_KEYS[i].min, INT_CFG_KEYS[i].max);
-            // 缓启动：只要热重载读到 BATT_BASELINE 就标记（含「改了又在重算前改回」的瞬态；
-            // 播种时清标记）。配置保存会整文件重写，故任何热重载都可能伴随基准改动。
-            if (strcmp(key, "BATT_BASELINE") == 0)
+            // 缓启动：仅基准值实际变化才标记（配置保存会整文件重写，值未变不打断软启动）；
+            // 播种时清标记。逐次热重载比较可捕获「改了又改回」的瞬态。
+            if (strcmp(key, "BATT_BASELINE") == 0 && *INT_CFG_KEYS[i].var != old)
                 soft_baseline_dirty = 1;
             return 1;
         }
