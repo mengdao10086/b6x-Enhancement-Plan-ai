@@ -284,8 +284,8 @@ export ANDROID_HOME=/path/to/Android/Sdk
 ./gradlew assembleRelease
 ```
 
-> 本地构建出的 APK 内**不含** `assets/tempctrl-arm64`（C 二进制由 CI 编译后注入），
-> 部署时 `Deployer.probe()` 会如实报「APK 内资源不完整」。C 编译参数见 [`daemon/build_tempctrl.sh`](daemon/build_tempctrl.sh)。
+> 直接 `./gradlew assembleRelease` 产出的 APK 内**不含** `assets/tempctrl-arm64`（Gradle 不编译 C），
+> 部署时 `Deployer.probe()` 会如实报「APK 内资源不完整」。需要本地完整打包用 [`build_local_apk.sh`](build_local_apk.sh)（NDK 编译 C → 注入 assets → Gradle）；C 编译参数见 [`daemon/build_tempctrl.sh`](daemon/build_tempctrl.sh)。
 
 **GitHub Actions**：构建链、触发条件、两个产物（GUI / lite）与产物命名以 [`.github/workflows/build.yml`](../.github/workflows/build.yml) 为准；C 编译参数以 [`daemon/build_tempctrl.sh`](daemon/build_tempctrl.sh) 为准。
 
