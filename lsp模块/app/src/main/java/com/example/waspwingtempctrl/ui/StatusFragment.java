@@ -12,7 +12,6 @@ import android.text.Spanned;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.LayoutInflater;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ImageView;
@@ -126,8 +125,6 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
      *  底部 padding 归明细块；明细为空时改由结论行承担，保证单行状态与拆分前等高。 */
     private int statusTopPad;
     private int statusBottomPad;
-    /** 行触摸日志限频（真机确认 DOWN/UP 是否到达行视图）。 */
-    private long lastRowTouchLogMs;
     /** 上次上屏时的「展示完整路径」开关；返页时若变了，重渲染行与提示。 */
     private boolean lastShowFullPath;
     private boolean showFullPathSeen;
@@ -170,6 +167,13 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
     /** 整段忙态文本（与 {@link #deployFullTextBackup} 成对）：恢复前先确认屏幕仍是它，避免覆盖结果。 */
     @Nullable
     private String deployFullTextPlaceholder;
+
+    /** 选中期间暂缓上屏的状态全文（选择结束后补上）；null = 无待补。 */
+    @Nullable
+    private String pendingStatusText;
+    /** 待补上屏时的参数（与 {@link #pendingStatusText} 成对）。 */
+    private boolean pendingStatusKeepHeight;
+    private boolean pendingStatusAnimate;
 
     /** 操作记录是否展开（默认收起）。 */
     private boolean logExpanded;
@@ -272,10 +276,12 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
         // 结论行/明细行与拆分前的单 TextView 逐像素一致：关掉 includeFontPadding 后，
         // 按字体度量把上下 font padding 补回结论行顶部与明细块底部（行间不重复补）。
         applyStatusTextMetrics();
-        // 整块长按复制全文：标签、动态值、提示与每一行共用同一份全文（行在创建时挂同一监听）。
+        // 整块长按复制全文：标签、提示与卡片空白处共用同一份全文。
+        // 动态值与明细行已开系统选择（textIsSelectable=true），长按归系统选择（含整条路径扩选），
+        // 不再挂自定义长按——否则 View 的长按监听会先吃掉手势，系统选择进不去；整块复制走卡头「复制」。
         TextCopy.copyOnLongPress(statusLabelView, this::statusCopyText);
-        TextCopy.copyOnLongPress(statusView, this::statusCopyText);
-        TextCopy.copyOnLongPress(statusProbeNoticeView, () -> probeNotices);
+        TextCopy.copyOnLongPress(view.findViewById(R.id.status_card_body), this::statusCopyText);
+        TextCopy.copyOnLongPress(statusProbeNoticeView, this::statusCopyText);
         statusProbeNoticeView.setOnClickListener(v -> TextCopy.tapFirstPath(statusProbeNoticeView));
         // 启动预取：本页随 ViewPager2 一起在冷启动建页，这里只提交后台任务（进程级一次、失败静默）。
         DeployStatusCache.prefetch(requireContext());
@@ -614,6 +620,9 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
         if (view == null || TextUtils.equals(value, view.getText())) {
             return;
         }
+        if (TextCopy.isSelecting(view)) {
+            return;   // 选择中不换字（setText 会清掉选区与手柄）；结果到达时由 writeStatusText 暂缓补上
+        }
         Motion.cancelHeightChange(statusStack);
         Motion.crossFade(() -> {
             if (statusView != null) {
@@ -724,15 +733,27 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
         return sb.toString();
     }
 
-    /** 长按复制的整块全文：结论 + 明细（不含状态块下方的探测提示，提示行另行复制）。 */
+    /**
+     * 复制用的整块全文：结论 + 明细 + （有提示时）状态块下方的探测提示。
+     * 拼接格式：{@code 结论\n明细行…\n提示行…}；提示为空时末尾不追加空行。
+     * 卡头「复制」按钮、标签/卡片空白处长按、提示行自身长按共用这一份，入口之间保持一致。
+     */
     private CharSequence statusCopyText() {
-        return fullStatusText();
+        final String base = fullStatusText();
+        final String notices = probeNotices;
+        if (base.isEmpty()) {
+            return notices == null ? "" : notices;
+        }
+        if (notices == null || notices.isEmpty()) {
+            return base;
+        }
+        return base + '\n' + notices;
     }
 
     /** 卡头「复制」入口：整块写入剪贴板并给出一次反馈（长按复制无提示，见 TextCopy）。 */
     private void copyStatusText(@NonNull View source) {
-        final String text = fullStatusText();
-        if (text.isEmpty()) {
+        final CharSequence text = statusCopyText();
+        if (text.length() == 0) {
             return;
         }
         TextCopy.copy(source.getContext(), text);
@@ -1547,7 +1568,43 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
         if (statusTextEquals(text)) {
             return;
         }
+        // 用户正在选择/分区复制时不 setText（会清掉选区与手柄）：先记下最新全文，
+        // 选择结束后补上。周期 5 秒仍会刷新，未处理的结果也不会丢。
+        final TextView selecting = selectingStatusView();
+        if (selecting != null) {
+            pendingStatusText = text;
+            pendingStatusKeepHeight = keepHeight;
+            pendingStatusAnimate = animate;
+            TextCopy.runWhenSelectionEnds(selecting, this::flushPendingStatusText);
+            return;
+        }
         swapStatusTextAnimated(text, keepHeight, animate);
+    }
+
+    /** 当前是否有状态文本处于选择态；返回那个控件（用于挂「选择结束」回调），没有则 null。 */
+    @Nullable
+    private TextView selectingStatusView() {
+        if (statusView != null && TextCopy.isSelecting(statusView)) {
+            return statusView;
+        }
+        for (TextView row : detailRowViews) {
+            if (TextCopy.isSelecting(row)) {
+                return row;
+            }
+        }
+        return null;
+    }
+
+    /** 选择结束后把选中期间攒下的最新全文补上（仍被选择则继续等下一次回调）。 */
+    private void flushPendingStatusText() {
+        if (pendingStatusText == null || selectingStatusView() != null) {
+            return;
+        }
+        final String text = pendingStatusText;
+        final boolean keepHeight = pendingStatusKeepHeight;
+        final boolean animate = pendingStatusAnimate;
+        pendingStatusText = null;
+        writeStatusText(text, keepHeight, animate);
     }
 
     /**
@@ -1771,15 +1828,17 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
         return animateRows ? addedRows : new ArrayList<>();
     }
 
-    /** 新建一行（整行一个 TextView）：挂路径点击、长按整块复制与限频触摸日志。 */
+    /**
+     * 新建一行（整行一个 TextView）：系统选择（长按）+ 路径短按弹卡（HoldWatcher 的 onTap）。
+     * 行可能建在 {@link #onViewCreated} 之后（探测结果动态新增），故逐行装一次
+     * {@link TextCopy#installPathSelection}；重复安装由它内部的 CALLBACKS 去重。
+     */
     private TextView createDetailRow(String text) {
         TextView row = (TextView) LayoutInflater.from(statusDetailList.getContext())
                 .inflate(R.layout.item_status_detail_row, statusDetailList, false);
         row.setIncludeFontPadding(false);
-        row.setFocusable(false);
-        row.setOnClickListener(v -> TextCopy.tapFirstPath(row));
-        row.setOnTouchListener(this::logRowTouch);
-        TextCopy.copyOnLongPress(row, this::statusCopyText);
+        // 不再 setFocusable(false)：可选中的 TextView 需要焦点才画得出选区手柄
+        TextCopy.installPathSelection(row);
         applyRowText(row, text);
         return row;
     }
@@ -1793,7 +1852,11 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
         shown = TextCopy.withPathColors(row, shown);
         row.setText(shown);
         final boolean hasPath = TextCopy.hasPath(shown);
-        TextCopy.refreshPathClickable(row, hasPath);
+        if (!row.isTextSelectable()) {
+            // 可选中行（明细/结论）的路径短按由 HoldWatcher 的 onTap 判定，不靠 clickable；
+            // 非可选中控件（探测提示）仍沿用原来的可点状态
+            TextCopy.refreshPathClickable(row, hasPath);
+        }
         // 静态自证：原始文本含路径的行必须确认渲染链补上了 span（无 span 也要留痕，不能静默）
         if (TextCopy.ABSOLUTE_PATH.matcher(raw).find()) {
             final int targetSpans = shown instanceof Spanned
@@ -1805,21 +1868,6 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
                     + " clickable=" + row.isClickable()
                     + " first=" + TextCopy.firstPathText(shown) + " text=" + raw);
         }
-    }
-
-    /** 行触摸日志（限频 1s）：只观察 DOWN/UP，返回 false，不影响点击与页面滚动。 */
-    private boolean logRowTouch(View v, MotionEvent event) {
-        final int action = event.getActionMasked();
-        if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_UP) {
-            return false;
-        }
-        final long now = System.currentTimeMillis();
-        if (now - lastRowTouchLogMs >= 1000L) {
-            lastRowTouchLogMs = now;
-            Log.w(TAG, "row touch " + (action == MotionEvent.ACTION_DOWN ? "DOWN" : "UP")
-                    + " clickable=" + v.isClickable() + " text=" + ((TextView) v).getText());
-        }
-        return false;
     }
 
     /**

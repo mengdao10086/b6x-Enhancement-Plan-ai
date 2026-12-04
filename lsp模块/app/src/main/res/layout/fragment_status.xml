@@ -32,6 +32,7 @@
             android:layout_height="wrap_content">
 
             <LinearLayout
+                android:id="@+id/status_card_body"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
@@ -99,13 +100,15 @@
                             android:textAppearance="@style/TextAppearance.B6XTempCtrl.Mono"
                             android:visibility="gone" />
 
+                        <!-- 动态值可系统选择/分区复制；长按在此进入系统选择（整块复制走卡头「复制」与卡片空白处长按） -->
                         <TextView
                             android:id="@+id/status_text"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
                             android:includeFontPadding="false"
-                            android:textAppearance="@style/TextAppearance.B6XTempCtrl.Mono" />
+                            android:textAppearance="@style/TextAppearance.B6XTempCtrl.Mono"
+                            android:textIsSelectable="true" />
                     </LinearLayout>
 
                     <!--
