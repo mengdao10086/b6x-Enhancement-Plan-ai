@@ -308,6 +308,9 @@ def _ui_note(entry, labels=None):
     if entry.get("hiddenWhen"):
         conds.append("以下键任一开启时本项隐藏："
                      + " / ".join(_label(k) for k in entry["hiddenWhen"]))
+    if entry.get("hiddenWhenOff"):
+        conds.append("以下键任一关闭时本项隐藏："
+                     + " / ".join(_label(k) for k in entry["hiddenWhenOff"]))
     if conds:
         nodes.append({"title": "生效条件", "text": "\n".join(conds)})
     # 「有注释才输出」：定义里写了 docDesc 或 confNote 才输出；都没有的键不产出 uiNote（逐字节不变）。
@@ -341,6 +344,9 @@ def build_params_json(definition):
         # 只有定义里写了才输出，未写则产物与改动前逐字节一致。
         if entry.get("hiddenWhen"):
             item["hiddenWhen"] = list(entry["hiddenWhen"])
+        # 反向依赖（值为 0 时隐藏）：与 hiddenWhen 方向相反，同样只有写了才输出。
+        if entry.get("hiddenWhenOff"):
+            item["hiddenWhenOff"] = list(entry["hiddenWhenOff"])
         # 表单级隐藏：键仍留在 keys / groups 里（键数、默认值与读写链不变），
         # 只是设置页表单不渲染该行；由其它页面维护的键用这一条（见 params.def.json notes）。
         # 只有定义里写了才输出，未写则产物与改动前逐字节一致。

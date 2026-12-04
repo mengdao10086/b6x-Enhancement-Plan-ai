@@ -1092,14 +1092,10 @@ final class ConfigKeyRow {
         placeCaption(fieldView, captionView, caption, hoistCaption);
         TextCopy.copyOnLongPress(captionView);
 
-        // 失焦即提交（钳制后的值回写控件并落盘；path 的落盘时机也只有这一处）；获焦即弹参数说明浮窗
-        // （UI_HINT_AUTO=0 时获焦不弹，「?」不受该开关限制）
+        // 失焦即提交（钳制后的值回写控件并落盘；path 的落盘时机也只有这一处）。
+        // 参数说明只由参数名后的「?」弹出，获焦不自动显示。
         input.setOnFocusChangeListener((v, hasFocus) -> {
-            if (hasFocus) {
-                if (HintOverlay.autoShowOnFocus(v.getContext())) {
-                    showHintFor(meta, fieldView);
-                }
-            } else {
+            if (!hasFocus) {
                 commit(true);
                 HintOverlay.dismissFor(meta.key);
             }
@@ -1607,14 +1603,15 @@ final class ConfigKeyRow {
     }
 
     /**
-     * 依 {@code hiddenWhen} 整行显隐：这些键中<b>任一</b>当前值为 1 时收起本行（{@link View#GONE}），否则恢复显示。
+     * 依 {@code hiddenWhen} / {@code hiddenWhenOff} 整行显隐：前者所列键中<b>任一</b>当前值为 1、
+     * 后者所列键中<b>任一</b>当前值为 0 时收起本行（{@link View#GONE}），否则恢复显示。
      *
      * <p><b>与 {@code requires} 的压暗是两件事</b>：压暗表示"未生效但仍在"，本方法表示"当前语境下整行无意义"。
      * 判据取不到值一律按<b>不隐藏</b>——与 {@link #isUnsatisfied} 的"取不到即未满足"刻意相反：定义写错时宁可
      * 多显示一行，也不能把默认该显示的键藏起来。
      *
-     * <p>本方法只切可见性：不改压暗、不改「未生效」徽标计数。当前唯一使用者是 {@code UI_DEPLOY_ENTRY}
-     * （其 {@code requires} 为空，故徽标不受影响）。
+     * <p>本方法只切可见性：不改压暗、不改「未生效」徽标计数。使用者是 {@code UI_DEPLOY_ENTRY}
+     * （{@code hiddenWhen}）与 {@code UI_PATH_COPY}（{@code hiddenWhenOff}）。
      */
     void refreshHiddenState() {
         boolean shouldHide = false;
@@ -1623,6 +1620,15 @@ final class ConfigKeyRow {
             if (value != null && value.intAt(0) != 0) {
                 shouldHide = true;
                 break;
+            }
+        }
+        if (!shouldHide) {
+            for (String dependency : meta.hiddenWhenOff) {
+                Value value = host.effectiveValue(dependency);
+                if (value != null && value.intAt(0) == 0) {
+                    shouldHide = true;
+                    break;
+                }
             }
         }
         final int target = shouldHide ? View.GONE : View.VISIBLE;
@@ -1919,19 +1925,6 @@ final class ConfigKeyRow {
         static void dismissFor(@NonNull String key) {
             if (current != null && current.showing && key.equals(current.key)) {
                 current.hide();
-            }
-        }
-
-        /**
-         * 「输入状态自动显示说明」开关 {@code UI_HINT_AUTO}（group webui，出厂 0）：只在输入框获焦时
-         * 决定要不要自动弹；「?」点击不走这个判据。每个焦点事件现读一次，改设置后无需重启。
-         */
-        static boolean autoShowOnFocus(@NonNull Context context) {
-            try {
-                Value value = ConfigStore.get(context).get("UI_HINT_AUTO");
-                return value == null || value.intAt(0) != 0;
-            } catch (Throwable t) {
-                return false;   // 读盘异常（配置损坏 / IO 失败）时按不自动显示处理，与该键出厂默认（0）保持语义一致
             }
         }
 

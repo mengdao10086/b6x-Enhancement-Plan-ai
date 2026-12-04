@@ -49,7 +49,7 @@ sys.dont_write_bytecode = True   # 不在 参数定义/ 里留 __pycache__（.gi
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_params  # noqa: E402  同目录模块，标准库路径规则即可导入
 
-EXPECTED_KEY_COUNT = 62
+EXPECTED_KEY_COUNT = 61
 VALID_TYPES = ("switch", "int", "multi", "path", "enum", "table")
 
 
@@ -131,6 +131,9 @@ def fail_check_b(definition):
         for hid in k.get("hiddenWhen", []):
             if hid not in keys:
                 problems.append("%s 的隐藏条件键 %r 不存在" % (name, hid))
+        for hid in k.get("hiddenWhenOff", []):
+            if hid not in keys:
+                problems.append("%s 的反向隐藏条件键 %r 不存在" % (name, hid))
         if k.get("role") == "master" and master_of.get(name) != k.get("group"):
             problems.append("%s 标记为组头开关，但分组 %r 的 master 不是它"
                             % (name, k.get("group")))

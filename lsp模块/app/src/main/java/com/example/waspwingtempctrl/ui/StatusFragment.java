@@ -161,6 +161,15 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
     /** 当前临时替换用的动态值（正在检测 / 部署中…，不含标签），与 backup 成对出现。 */
     @Nullable
     private String deployFirstLinePlaceholder;
+    /**
+     * 忙态整段备份：当前文本不是「部署状态：」形态（如动作结果）时，忙态只能整段替换，
+     * 这里存替换前的全文，失败时恢复。仅与 {@link #showDeployBusyPlaceholder} 配对使用。
+     */
+    @Nullable
+    private String deployFullTextBackup;
+    /** 整段忙态文本（与 {@link #deployFullTextBackup} 成对）：恢复前先确认屏幕仍是它，避免覆盖结果。 */
+    @Nullable
+    private String deployFullTextPlaceholder;
 
     /** 操作记录是否展开（默认收起）。 */
     private boolean logExpanded;
@@ -324,6 +333,8 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
         view.findViewById(R.id.btn_uninstall).setOnClickListener(v -> confirmUninstall());
         view.findViewById(R.id.btn_stop).setOnClickListener(v -> confirmStopDaemon());
         view.findViewById(R.id.btn_start).setOnClickListener(v -> startDaemon());
+        // 卡头「复制」：整块复制结论行 + 明细行（与长按整块复制同一份文本）
+        view.findViewById(R.id.btn_copy_status).setOnClickListener(v -> copyStatusText(v));
 
         // 滚动条常显 + 加粗（见 fragment_status.xml），这里才接得上"按住滚动条拖动"
         ScrollbarDrag.attach(view.findViewById(R.id.status_scroll));
@@ -612,6 +623,38 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
     }
 
     /**
+     * 部署/拉起的忙态占位：优先只换结论行（保留明细、行数不变）；当前文本不是「部署状态：」形态
+     * （典型是上一次动作结果，标签已隐藏）时整段换成忙态，保证自动部署与手动按钮一样能看到
+     * 「部署状态：部署中… / 正在拉起」，而不是只剩进度条在转。整段替换前的全文记入
+     * {@link #deployFullTextBackup}，失败时由 {@link #restoreDeployBusyPlaceholder} 恢复。
+     */
+    private void showDeployBusyPlaceholder(int placeholderRes) {
+        if (replaceDeployFirstLine(placeholderRes)) {
+            return;
+        }
+        final String busy = getString(placeholderRes);
+        deployFullTextBackup = fullStatusText();
+        deployFullTextPlaceholder = busy;
+        writeStatusText(busy, false, true);
+    }
+
+    /** 失败时恢复忙态替换前的文本：首行替换与整段替换两条路径各还原各的。 */
+    private void restoreDeployBusyPlaceholder() {
+        if (deployFirstLineBackup != null) {
+            restoreDeployFirstLineIfNeeded();
+            return;
+        }
+        final String backup = deployFullTextBackup;
+        final String placeholder = deployFullTextPlaceholder;
+        deployFullTextBackup = null;
+        deployFullTextPlaceholder = null;
+        // 只在屏幕仍是该忙态时恢复：结果已整段覆盖（成功路径）就不动它
+        if (backup != null && placeholder != null && placeholder.equals(fullStatusText())) {
+            writeStatusText(backup, false, true);
+        }
+    }
+
+    /**
      * 扫描失败时恢复被临时替换的动态值（失败分支只弹对话框、不换文本，不能把值留在「正在检测」）。
      * 仅在动态值仍是该临时态时恢复，避免把过期备份写进已被其它结果覆盖的文本。
      */
@@ -630,10 +673,12 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
         writeDeployFirstLineValue(backup);
     }
 
-    /** 作废首行替换的备份（结果已整段覆盖时调用，避免过期备份被后续失败分支误用）。 */
+    /** 作废忙态替换的备份（结果已整段覆盖时调用，避免过期备份被后续失败分支误用）。 */
     private void clearDeployFirstLineBackup() {
         deployFirstLineBackup = null;
         deployFirstLinePlaceholder = null;
+        deployFullTextBackup = null;
+        deployFullTextPlaceholder = null;
     }
 
     /** 第一行结束位置（不含换行符）；无换行时返回整串长度。 */
@@ -682,6 +727,16 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
     /** 长按复制的整块全文：结论 + 明细（不含状态块下方的探测提示，提示行另行复制）。 */
     private CharSequence statusCopyText() {
         return fullStatusText();
+    }
+
+    /** 卡头「复制」入口：整块写入剪贴板并给出一次反馈（长按复制无提示，见 TextCopy）。 */
+    private void copyStatusText(@NonNull View source) {
+        final String text = fullStatusText();
+        if (text.isEmpty()) {
+            return;
+        }
+        TextCopy.copy(source.getContext(), text);
+        Toast.makeText(source.getContext(), R.string.status_copy_done, Toast.LENGTH_SHORT).show();
     }
 
     /** 结论行 + 当前明细行（原始文本）拼回整段，供只换结论行的占位写入。 */
@@ -944,8 +999,8 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
         deployFailed = false;
         // 已有动作在跑时 runAsync 会直接返回（只写一条操作记录），此时不能换占位文案，否则会永久残留
         if (!actionRunning) {
-            // 占位与结果统一走动画入口；动作进行中不覆盖现有状态
-            replaceDeployFirstLine(R.string.status_deploy_busy);
+            // 手动与自动同一套：当前不是部署状态形态（如动作结果）时整段换忙态
+            showDeployBusyPlaceholder(R.string.status_deploy_busy);
         }
         runAsyncBlocking(busyText, () -> {
             try {
@@ -967,7 +1022,7 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
         }, false, true, () -> {
             if (deployFailed) {
                 // 失败恢复被替换的结论行；清一次性标记，允许下一轮重新判定
-                restoreDeployFirstLineIfNeeded();
+                restoreDeployBusyPlaceholder();
                 clearPromptMark();
                 if (Deployer.isAutoUpdateEnabled(app)) {
                     noteAutoDeployFailure();   // 手动失败也要退避，否则下一拍自动更新会立即重跑
@@ -981,7 +1036,7 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
                 }
             }
             if (deployPlaced) {
-                startDaemon(!auto);   // 与部署同源：仅用户触发时显示「正在拉起」占位
+                startDaemon();   // 与手动部署同源：自动链也显示「正在拉起」占位
             }
         }, RESULT_HOLD_MS);
     }
@@ -1025,23 +1080,19 @@ public class StatusFragment extends Fragment implements SetupActivity.PageAware 
                 () -> Deployer.get(app).uninstall().describe(), false, true);
     }
 
-    /** 用户入口（按钮 / 根可用提示 / 未运行提示）：状态区显示「正在拉起」，结果按实际内容刷新。 */
+    /**
+     * 用户入口（按钮 / 根可用提示 / 未运行提示 / 部署后的自动接拉起）：状态区先显示「正在拉起」，
+     * 结果按实际内容刷新。自动与手动同一套，保证自动部署链也能看到进行态。
+     */
     private void startDaemon() {
-        startDaemon(true);
-    }
-
-    /** @param userVisible true = 用户触发：先播「正在拉起」占位；自动部署链传 false */
-    private void startDaemon(boolean userVisible) {
         daemonStoppedByUser = false;   // 用户明确要拉起：把「刚停过」的抑制位清掉
         final Context app = requireContext().getApplicationContext();
-        if (userVisible && !actionRunning) {
-            replaceDeployFirstLine(R.string.status_deploy_starting);
+        if (!actionRunning) {
+            showDeployBusyPlaceholder(R.string.status_deploy_starting);
         }
-        final Runnable restorePlaceholder =
-                userVisible ? this::restoreDeployFirstLineIfNeeded : null;
         runAsyncBlocking(getString(R.string.status_busy_start),
                 () -> Deployer.get(app).startDaemon().describe(), false, true,
-                restorePlaceholder, RESULT_HOLD_MS);
+                this::restoreDeployBusyPlaceholder, RESULT_HOLD_MS);
     }
 
     private void stopDaemon() {

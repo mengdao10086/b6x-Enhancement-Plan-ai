@@ -327,7 +327,7 @@ final class TextCopy {
             expanded = false;
             this.mode = mode;
             // 开关实时读取（与其它 webui 组界面键同一套），创建当帧即生效
-            if (isPathCopyEnabled(view.getContext())) {
+            if (isWholePathExpandEnabled(view.getContext())) {
                 // 部分系统把 ActionMode 推迟到抬手之后才建：按压期已过但确实按够了，
                 // 此时系统刚落定那一段选区，再扩一次（按住期间已主动扩过则重复一次无副作用）
                 if (holdElapsed || expanded) {
@@ -368,8 +368,8 @@ final class TextCopy {
             holdElapsed = false;
             holding = true;
             view.removeCallbacks(expandAfterHold);
-            if (!isPathCopyEnabled(view.getContext())) {
-                return;   // 关：不扩选、不弹卡、不着色，手势原样交给系统
+            if (!isWholePathExpandEnabled(view.getContext())) {
+                return;   // 整条扩选不可用：不排计时；短按弹卡由 HoldWatcher 照常判定
             }
             long delay = ViewConfiguration.getLongPressTimeout() + holdToExpandMs(view.getContext());
             view.postDelayed(expandAfterHold, delay);
@@ -600,8 +600,8 @@ final class TextCopy {
          * 一致地表示"这次按压从未满足扩选条件"。
          */
         private void expandIfStillHolding() {
-            if (!isPathCopyEnabled(view.getContext())) {
-                return;   // 按住期间开关被关：到点也不扩，退回系统那一段选区
+            if (!isWholePathExpandEnabled(view.getContext())) {
+                return;   // 按住期间开关被关或完整路径已关：到点也不扩，退回系统那一段选区
             }
             holdElapsed = true;
             if (!holding || expanded) {
@@ -1260,6 +1260,15 @@ final class TextCopy {
         } catch (RuntimeException e) {
             return true;
         }
+    }
+
+    /**
+     * 「整条路径扩选」是否可用：开关开启 <b>且</b>「展示完整路径」开启。
+     * 后者关闭时路径只显示文件名，扩成完整路径既不可见也无意义，故自动关闭；
+     * 短按路径小卡（复制完整路径/跳转）不受影响，仍由 {@link #isPathCopyEnabled} 单独控制。
+     */
+    private static boolean isWholePathExpandEnabled(Context context) {
+        return isPathCopyEnabled(context) && PathDisplay.showFull(context);
     }
 
     /**

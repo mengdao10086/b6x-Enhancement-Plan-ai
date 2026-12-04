@@ -28,6 +28,9 @@
     <string name="status_action_uninstall">卸载部署</string>
     <string name="status_action_start">拉起daemon</string>
     <string name="status_action_stop">kill daemon</string>
+    <!-- 部署状态卡头的复制入口：整块复制结论行 + 明细行 -->
+    <string name="status_action_copy">复制</string>
+    <string name="status_copy_done">已复制部署状态</string>
     <string name="status_busy_other">上一个动作还没结束，请稍候</string>
     <string name="status_dialog_diag">诊断</string>
     <string name="status_dialog_failed">执行失败</string>
