@@ -71,11 +71,6 @@
     X(g_cfg.COLD_DEADZONE, 3) \
     X(g_cfg.ramp_dispatch, 3) \
     X(g_cfg.reconnect_keep_cycles, 3) \
-    X(g_cfg.soft_start_on, 1) \
-    X(g_cfg.soft_start_strength_p100, 7) \
-    X(g_cfg.time_comp_on, 1) \
-    X(g_cfg.time_comp_strength_p100, 3) \
-    X(g_cfg.time_comp_cap_p100, 50) \
     X(g_cfg.CPU_FILTER_ALPHA, 25) \
     X(g_cfg.cold_map_start, 40) \
     X(g_cfg.cold_map_exp, 150) \

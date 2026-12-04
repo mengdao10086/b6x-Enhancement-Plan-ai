@@ -108,16 +108,6 @@ struct TempCfg {
     int reconnect_keep_cycles;
     // --- 基准温度 ---
     int BATT_BASELINE;    // 基准温度 35.0°C
-    // SOFT_START 第 1 值：连接缓启动开关
-    int soft_start_on;
-    // SOFT_START 第 2 值：缓启动基础强度 k_base（÷100，7=0.07）
-    int soft_start_strength_p100;
-    // TIME_COMP 第 1 值：时间补偿开关
-    int time_comp_on;
-    // TIME_COMP 第 2 值：每周期增量 k_step（÷100，3=0.03）
-    int time_comp_strength_p100;
-    // TIME_COMP 第 3 值：新值权重上限 cap（÷100，50=0.5）
-    int time_comp_cap_p100;
     // CPU 滤波系数（%）
     int CPU_FILTER_ALPHA;
     // --- 冷端→风扇映射 ---
@@ -253,11 +243,6 @@ static struct TempCfg g_cfg = {
     .ramp_dispatch = 3,
     .reconnect_keep_cycles = 3,
     .BATT_BASELINE = 350,
-    .soft_start_on = 1,
-    .soft_start_strength_p100 = 7,
-    .time_comp_on = 1,
-    .time_comp_strength_p100 = 3,
-    .time_comp_cap_p100 = 50,
     .CPU_FILTER_ALPHA = 25,
     .cold_map_start = 40,
     .cold_map_exp = 150,
@@ -305,7 +290,7 @@ static struct TempCfg g_cfg = {
     .log_file_path = "",
     .LOG_MAX = 16256,
     .APP_LAUNCH_ENABLED = 0,
-    .auto_restart_on_update = 1,
+    .auto_restart_on_update = 0,
     .app_launch_cooldown = 60,
     .app_watchdog_cycles = 6,
     .app_launch_screen_gate_enabled = 1,
@@ -488,19 +473,6 @@ static int pid_batt_last_update_cycle = -1; // 上次温度更新的控制周期
 // 写完一行曲线即清零后者的标记位（见 append_webui_row）。
 static int pid_input_cdeg = -1;
 static int pid_recompute_pending = 0;
-
-// --- 连接缓启动（SOFT_START / TIME_COMP）运行状态 ---
-// 软目标为 0.1°C 整数，仅 active 时作为 PID 误差基线；T1 从播种输入出发，T2 为当前实际输入出发的候选（仅同侧参与比较）。
-static int soft_target_10 = 0;                    // 当前有效目标（0.1°C；inactive 时不使用）
-static int soft_t1_10 = 0;                        // T1 轨迹值（0.1°C）
-static int soft_seed_baseline = 0;                // 播种时的 BATT_BASELINE（0.1°C）
-static int soft_seed_cycle = 0;                   // 播种时的控制周期号（n = 当前 - 此值）
-static int soft_seed_side = 0;                    // 播种输入相对基准的侧：+1 高 / -1 低 / 0 相等
-static int soft_step_done = 0;                    // 播种后是否已执行首次推进（日志/断言用）
-static int soft_start_active = 0;                 // 1=缓启动进行中
-static int soft_start_pending = 0;                // 1=已请求，等待首个有效温度播种
-static int soft_baseline_dirty = 0;               // 配置热重载检测到基准变化（含改了又改回）
-static int soft_baseline_changed_since_compute = 0;  // 软目标自上次 PID 计算后变过
 
 // --- 输出映射与对齐 ---
 static int pid_align_rpm = 2000;          // PID 目标 RPM（仅初始化对齐与日志使用；风扇下发已由 compute_fan_target 独立计算）
@@ -845,12 +817,7 @@ static int parse_int_cfg(const char *key, int val) {
     int n = (int)(sizeof(INT_CFG_KEYS) / sizeof(INT_CFG_KEYS[0]));
     for (int i = 0; i < n; i++) {
         if (strcmp(key, INT_CFG_KEYS[i].key) == 0) {
-            int old = *INT_CFG_KEYS[i].var;
             *INT_CFG_KEYS[i].var = clamp(val, INT_CFG_KEYS[i].min, INT_CFG_KEYS[i].max);
-            // 缓启动：仅基准值实际变化才标记（配置保存会整文件重写，值未变不打断软启动）；
-            // 播种时清标记。逐次热重载比较可捕获「改了又改回」的瞬态。
-            if (strcmp(key, "BATT_BASELINE") == 0 && *INT_CFG_KEYS[i].var != old)
-                soft_baseline_dirty = 1;
             return 1;
         }
     }
@@ -981,25 +948,6 @@ static int parse_pid_cfg(const char *key, int val, const char *val_str) {
         if (n >= 1) g_cfg.pid_cpu_comp_filter_alpha = clamp(a, 1, 100);
         if (n >= 2) g_cfg.pid_cpu_comp_divisor = clamp(b, 5, 200);
         if (n >= 3) g_cfg.pid_cpu_comp_offset = clamp(c, 0, 500);
-        return 1;
-    }
-    // SOFT_START = 开关 基础强度(÷100)
-    // 缓启动期间新值权重起点 k_base = 强度/100；0 = 每周期最小步进 0.1°C
-    if (strcmp(key, "SOFT_START") == 0) {
-        int on = g_cfg.soft_start_on, k = g_cfg.soft_start_strength_p100;
-        int n = sscanf(val_str, "%d %d", &on, &k);
-        if (n >= 1) g_cfg.soft_start_on = (on != 0);
-        if (n >= 2) g_cfg.soft_start_strength_p100 = clamp(k, 0, 100);
-        return 1;
-    }
-    // TIME_COMP = 开关 每周期增量(÷100) 新值权重上限(÷100)
-    // 缓启动期间 α_n = min(上限, k_base + 增量×n)；关闭时 α 固定为 k_base
-    if (strcmp(key, "TIME_COMP") == 0) {
-        int on = g_cfg.time_comp_on, step = g_cfg.time_comp_strength_p100, cap = g_cfg.time_comp_cap_p100;
-        int n = sscanf(val_str, "%d %d %d", &on, &step, &cap);
-        if (n >= 1) g_cfg.time_comp_on = (on != 0);
-        if (n >= 2) g_cfg.time_comp_strength_p100 = clamp(step, 0, 100);
-        if (n >= 3) g_cfg.time_comp_cap_p100 = clamp(cap, 1, 100);
         return 1;
     }
     // PID_SPEED_RECALL = 开关 回溯速度权重(÷1000)
@@ -5144,14 +5092,14 @@ static float pid_spd_nl_map(float v) {
  * PID 计算（单累积器 OUTPUT = clamp(acc + kdp, 0, 1)）。公式与各步（error/速度/KDP/动态目标/KI 削减/
  * 跳过①）见 逻辑说明.md「单累积器公式」。
  * @param batt_cdeg 电池温度（0.01°C，纯电池，不含补偿；取滤波值，3680 = 36.80°C）
- * @param baseline_10 误差基线（0.1°C；缓启动时为软目标，否则为 BATT_BASELINE）
+ * @param baseline_10 误差基线（0.1°C；= BATT_BASELINE）
  * @param dt       距上次重算以来的 5 秒周期数（钳位 0.6~6，1 = 5s）
  * @param cpu_comp CPU 补偿（°C，已 EMA 平滑）
- * @param input_changed 本周期温度窗口或软目标是否变化（0=都未变，kdp 沿用）
+ * @param input_changed 本周期温度窗口是否变化（0=未变，kdp 沿用）
  * @return 归一化输出 0.0~1.0
  */
 static float pid_compute(int batt_cdeg, int baseline_10, float dt, float cpu_comp, int input_changed, int recall_on, float recall_v) {
-    // 输入误差（纯电池）；基线为 0.1°C 口径（缓启动时为软目标，否则为 BATT_BASELINE），此处按 0.01°C 换算
+    // 输入误差（纯电池）；基线为 0.1°C 口径（= BATT_BASELINE），此处按 0.01°C 换算
     float error = (batt_cdeg - baseline_10 * 10) / 100.0f;
 
     // 速度项（°C/周期）：首次重算（无常值历史）时 v=0；温度未变时用回溯速度（recall_on）
@@ -5186,7 +5134,7 @@ static float pid_compute(int batt_cdeg, int baseline_10, float dt, float cpu_com
         pid_target_f += ta * (raw_target - pid_target_f);
     }
 
-    // KI 分段倍率表重算：门控与下面的 KDP 一致（温度窗口变化或软目标变化），
+    // KI 分段倍率表重算：门控与下面的 KDP 一致（温度窗口变化），
     // 取样 = 上次重算算出的目标冷值 pid_align_cold；本轮升/降倍率只作用于 KI 升/降速率（不作用于 KDP）。
     if (input_changed)
         ki_cut_refresh(pid_align_cold);
@@ -5479,49 +5427,6 @@ static void ramp_tick(void) {
     if (done) ramp_slots_left = 0;
 }
 
-// ======================== 连接缓启动（SOFT_START / TIME_COMP） ========================
-// 规格见 .claude/subagent方案存放区/温控/连接缓启动-方案.md 的 R10；仅 pid_log（debug_pid）输出。
-
-/** 0.1°C 量化：pid_batt_filtered（0.01°C）四舍五入；未初始化时用原始读数。 */
-static int soft_input_10(int batt_raw) {
-    if (pid_batt_filtered < 0) return batt_raw;
-    return (pid_batt_filtered + 5) / 10;
-}
-
-/** 符号：+1 高于基准 / -1 低于基准 / 0 相等 */
-static int soft_sign(int v) { return (v > 0) - (v < 0); }
-
-/** 单步向 target 滤波（0.1°C 整数）：最小 1 档、不越过。 */
-static int soft_filter_toward(int cur, int target, float alpha) {
-    int diff = target - cur;
-    int ad = diff < 0 ? -diff : diff;
-    if (ad == 0) return cur;
-    int step = (int)(alpha * ad + 0.5f);
-    if (step < 1) step = 1;
-    if (step > ad) step = ad;
-    return diff > 0 ? cur + step : cur - step;
-}
-
-/** 请求缓启动：仅开关开启且当前无 active/pending 时接受；真正播种留到有有效温度。 */
-static void soft_start_request(const char *reason) {
-    if (!g_cfg.soft_start_on) return;
-    if (soft_start_active || soft_start_pending) return;
-    soft_start_pending = 1;
-    pid_log("缓启动 请求（%s）", reason);
-}
-
-/** 取消缓启动并回到真实基准；软目标变化留给下一次 PID 计算触发 KDP/分段倍率刷新。 */
-static void soft_start_cancel(const char *reason) {
-    if (!soft_start_active && !soft_start_pending) return;
-    pid_log("缓启动 取消（%s）", reason);
-    if (soft_start_active && soft_target_10 != g_cfg.BATT_BASELINE)
-        soft_baseline_changed_since_compute = 1;
-    soft_start_active = 0;
-    soft_start_pending = 0;
-    soft_step_done = 0;
-    soft_target_10 = g_cfg.BATT_BASELINE;
-}
-
 /**
  * 重置 PID 核心状态（积分、误差、滤波、补偿）
  * 不同场景的调用者在此基础上附加各自的额外重置逻辑
@@ -5548,7 +5453,6 @@ static void pid_reset_core(void) {
     ki_cut_mult_kdp = (float)KI_CUT_NONE;
     ki_cut_mult_up = (float)KI_CUT_NONE;
     ki_cut_mult_dn = (float)KI_CUT_NONE;
-    soft_start_cancel("PID 重置");   // 启动/长断连后由调用点按需重新请求
 }
 
 /**
@@ -5733,7 +5637,6 @@ static void reconnect_align(void) {
             pending_align_since = mono_now();
             write_log("重连 PID 状态已重置，进入待对齐（等待真实回传）");
             first_run = 1;
-            soft_start_request("长断连");   // 短断连/设备切换不触发
         }
     }
 }
@@ -5763,7 +5666,7 @@ struct PidCycleCtx {
     time_t now_wall;       // 日志 epoch（墙钟）
     int    ctrl_cycles;    // 本轮控制周期计数（原 pid_cycle 内 static）
     int    batt_raw;       // 原始电池温度（0.1°C）
-    int    baseline_10;    // 本轮 PID 误差基线（0.1°C；缓启动时为软目标，否则为 BATT_BASELINE）
+    int    baseline_10;    // 本轮 PID 误差基线（0.1°C；= BATT_BASELINE）
     int    total_comp_10;  // CPU 补偿（0.1°C）
     float  cpu_comp;       // CPU 补偿（°C，日志用）
     int    filter_forced;  // 停机追赶是否强制本轮重算
@@ -5843,106 +5746,6 @@ static void pid_filter_batt(struct PidCycleCtx *ctx) {
 }
 
 /**
- * 连接缓启动：处理 pending → 用当前实际 PID 输入精确播种（R10：不立即滤波）。
- * 必须在 pid_filter_batt 之后调用，保证 pid_batt_filtered 已是本周期输入；无有效温度时保持 pending。
- */
-static void soft_start_consume(struct PidCycleCtx *ctx) {
-    if (!soft_start_active && !soft_start_pending) return;
-
-    // active 期间先查失效：开关关闭 / 基准变化（含配置热重载「改了又改回」）
-    if (soft_start_active &&
-        (!g_cfg.soft_start_on || g_cfg.BATT_BASELINE != soft_seed_baseline || soft_baseline_dirty)) {
-        soft_start_cancel(!g_cfg.soft_start_on ? "开关关闭" : "基准变化");
-        return;
-    }
-    if (!soft_start_pending) return;
-    if (!g_cfg.soft_start_on) { soft_start_pending = 0; return; }
-
-    int seed = soft_input_10(ctx->batt_raw);
-    if (seed < 0) return;   // 温度无效：保持 pending，等下一拍
-
-    int B = g_cfg.BATT_BASELINE;
-    soft_start_pending = 0;
-    soft_seed_baseline = B;
-    soft_baseline_dirty = 0;
-    soft_seed_cycle = ctx->ctrl_cycles;
-    soft_t1_10 = seed;
-    soft_target_10 = seed;
-    soft_step_done = 0;
-    soft_seed_side = soft_sign(seed - B);
-    if (soft_seed_side == 0) {
-        soft_start_active = 0;
-        pid_log("缓启动 播种：输入%d=基准%d，无需缓启动", seed, B);
-        return;
-    }
-    soft_start_active = 1;
-    soft_baseline_changed_since_compute = 1;
-    pid_log("缓启动 播种：输入%d 基准%d 侧%+d 强度%d/100 时间补偿%s",
-            seed, B, soft_seed_side, g_cfg.soft_start_strength_p100,
-            g_cfg.time_comp_on ? "开" : "关");
-}
-
-/**
- * 连接缓启动：计算本轮有效基线（R10.3 同侧约束 + T1/T2），并返回软目标是否变化。
- * 仅在 pid_compute_stage 真跑 PID 时调用；无强制重算，只随既有重算推进。
- */
-static int soft_start_effective_baseline(struct PidCycleCtx *ctx, int *soft_changed) {
-    // inactive 时也要消费「取消/失效」留下的变化标记：下一次 PID 计算仍须刷新 KDP/PID_CUT
-    if (!soft_start_active) {
-        *soft_changed = soft_baseline_changed_since_compute;
-        soft_baseline_changed_since_compute = 0;
-        return g_cfg.BATT_BASELINE;
-    }
-    *soft_changed = 0;
-
-    int B = g_cfg.BATT_BASELINE;
-    if (!g_cfg.soft_start_on || B != soft_seed_baseline || soft_baseline_dirty) {
-        int changed = soft_target_10 != B;
-        soft_start_cancel(!g_cfg.soft_start_on ? "开关关闭" : "基准变化");
-        *soft_changed = changed || soft_baseline_changed_since_compute;
-        soft_baseline_changed_since_compute = 0;
-        return B;
-    }
-
-    int n = ctx->ctrl_cycles - soft_seed_cycle;
-    if (n < 0) n = 0;
-    float k_base = g_cfg.soft_start_strength_p100 / 100.0f;
-    float alpha = k_base;
-    if (g_cfg.time_comp_on) {
-        float k_step = g_cfg.time_comp_strength_p100 / 100.0f;
-        float cap = g_cfg.time_comp_cap_p100 / 100.0f;
-        alpha = k_base + k_step * (float)n;
-        if (alpha > cap) alpha = cap;   // cap 是总上限，先于最小步进
-    }
-
-    int t1_cand = soft_filter_toward(soft_t1_10, B, alpha);
-    int input_10 = soft_input_10(ctx->batt_raw);
-    int cur_side = (input_10 < 0) ? 0 : soft_sign(input_10 - B);
-    int chosen = t1_cand;
-    int t2_cand = -1;
-    if (cur_side == soft_seed_side && soft_seed_side != 0) {
-        t2_cand = soft_filter_toward(input_10, B, alpha);
-        if (abs(t2_cand - B) < abs(t1_cand - B)) chosen = t2_cand;
-    }
-
-    int changed = soft_baseline_changed_since_compute;
-    soft_baseline_changed_since_compute = 0;
-    int first_step = !soft_step_done;
-    if (chosen != soft_t1_10) changed = 1;
-    soft_t1_10 = chosen;
-    soft_target_10 = chosen;
-    soft_step_done = 1;
-    *soft_changed = changed;
-    pid_log("缓启动 n=%d α=%.2f T1=%d T2=%d 目标=%d 基准=%d 首步=%d",
-            n, alpha, t1_cand, t2_cand, chosen, B, first_step);
-    if (soft_t1_10 == B) {
-        soft_start_active = 0;
-        pid_log("缓启动 完成：目标已到基准%d", B);
-    }
-    return chosen;
-}
-
-/**
  * 阶段 ⑤⑥：重算判定 + 整轮冻结。
  * @return 1=本轮真跑 PID；0=跳过（温度/补偿/滤波未变，或整轮冻结）
  */
@@ -5979,11 +5782,8 @@ static void pid_compute_stage(struct PidCycleCtx *ctx) {
     // 走到这里 = 本轮真跑 PID（没被跳过①/②挡下）：给曲线行打重算标记。
     pid_recompute_pending = 1;
 
-    // 缓启动：取本轮有效基线（可能推进 T1/T2）；软目标变化与温度窗口变化同样驱动 KDP/PID_CUT 刷新
-    int soft_was_active = soft_start_active;   // 本周期是否处于缓启动（结束拍也按 active 处理，关闭回溯速度）
-    int soft_changed = 0;
-    ctx->baseline_10 = soft_start_effective_baseline(ctx, &soft_changed);
-    int input_changed = batt_window_changed || soft_changed;
+    ctx->baseline_10 = g_cfg.BATT_BASELINE;
+    int input_changed = batt_window_changed;
 
     // dt：距上次重算以来的 5 秒周期数（1 = 5s），钳位 0.6~6（3s~30s）。标定单位为每 5s 周期
     float dt = (float)(ctx->now - pid_last_change_time) / 5.0f;
@@ -5994,14 +5794,14 @@ static void pid_compute_stage(struct PidCycleCtx *ctx) {
     // 无变化回溯速度：仅温度未变、开关开启、锚点有效时注入，否则走常规 v
     int recall_on = 0;
     float recall_v = 0.0f;
-    if (g_cfg.pid_spd_recall_on && !batt_window_changed && !soft_was_active &&
+    if (g_cfg.pid_spd_recall_on && !batt_window_changed &&
         recall_cycles >= 1 && recall_anchor > 0 && ctx->batt_raw > 0 && pid_last_change_time != 0) {
         recall_on = 1;
         recall_v = ((float)(ctx->batt_raw - recall_anchor) / (float)recall_cycles / 10.0f)
                    * (g_cfg.pid_spd_recall_weight / 1000.0f);
     }
 
-    // --- PID 计算（电池 error 用滤波值 pid_batt_filtered(0.01°C) + cpu_comp；基线为缓启动软目标/真实基准；温度与软目标都未变时 kdp 沿用）---
+    // --- PID 计算（电池 error 用滤波值 pid_batt_filtered(0.01°C) + cpu_comp；基线为 BATT_BASELINE；温度未变时 kdp 沿用）---
     float pid_out = pid_compute(pid_batt_filtered, ctx->baseline_10, dt, ctx->cpu_comp,
                                 input_changed, recall_on, recall_v);
 
@@ -6041,7 +5841,6 @@ static void pid_cycle(void) {
 
     if (!pid_collect_inputs(&ctx)) return;
     pid_filter_batt(&ctx);
-    soft_start_consume(&ctx);
     if (!pid_should_recompute(&ctx)) return;
     pid_compute_stage(&ctx);
     pid_dispatch(&ctx);
@@ -6083,11 +5882,6 @@ static void maintain_config_and_temp_stop(void) {
         if (active_pid_cold_max != cap_before || last_perf_enabled != perf_before)
             pid_seed_from_device("配置热重载", PID_SEED_PRIO_RELOAD);
     }
-    // 缓启动：开关关闭或基准变化立即失效（基准 dirty 由 parse_int_cfg 在热重载时置位）
-    if (!g_cfg.soft_start_on)
-        soft_start_cancel("开关关闭");
-    else if (soft_start_active && (g_cfg.BATT_BASELINE != soft_seed_baseline || soft_baseline_dirty))
-        soft_start_cancel("基准变化");
     maintain_temp_stop();
 }
 
@@ -6107,7 +5901,6 @@ static int main_loop(void) {
 
     // 临时停止闸门：状态已由本拍 maintain_config_and_temp_stop() 刷新；生效时跳过本轮全部写控制。
     if (temp_stop_active()) {
-        soft_start_cancel("临时停止");
         return 1;
     }
 
@@ -7071,7 +6864,6 @@ static void run_main_loop(struct MainCtx *ctx) {
     int app_was_alive = 0;   // 仅主循环段使用（原 main 顶部局部量）
     // --- PID 初始化（放在 BLE 就绪后）---
     pid_reset_core();
-    soft_start_request("启动");
 
     // --- 进入工作模式 ---
     app_was_alive = 1;
